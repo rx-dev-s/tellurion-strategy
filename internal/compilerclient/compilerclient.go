@@ -340,6 +340,109 @@ func execRunner(ctx context.Context, bin string, args []string, env []string) (f
 	}, nil
 }
 
+// DraftCompile 实现 asset.DraftCompiler：同一次 exec 模型，但同步等待并读回
+// `-report` 里的形状结论（C3 可选子项）。
+//
+// 为什么同步：draft 的调用方是生成循环，它要的是「这份源码能不能编译」，
+// 没有作业行可以轮询；因此进程退出后直接读报告，超时由子进程硬上界兜底。
+func (c *Compiler) CompileDraft(ctx context.Context, req asset.DraftCompileRequest) (asset.DraftCompileResult, error) {
+	job := jobFile{
+		Carrier:    string(req.Carrier),
+		ABIVersion: req.ABIVersion,
+		Entry:      req.Entry,
+		Source:     req.Source,
+		BuiltBy:    "compilerclient draft " + c.ToolchainID(),
+	}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: encode job: %v", asset.ErrCompileUnavailable, err)
+	}
+	jobFileHandle, err := os.CreateTemp("", "strategy-draft-*.json")
+	if err != nil {
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: create job file: %v", asset.ErrCompileUnavailable, err)
+	}
+	jobPath := jobFileHandle.Name()
+	if _, err := jobFileHandle.Write(raw); err != nil {
+		_ = jobFileHandle.Close()
+		_ = os.Remove(jobPath)
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: write job file: %v", asset.ErrCompileUnavailable, err)
+	}
+	if err := jobFileHandle.Close(); err != nil {
+		_ = os.Remove(jobPath)
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: close job file: %v", asset.ErrCompileUnavailable, err)
+	}
+	defer func() { _ = os.Remove(jobPath) }()
+
+	reportHandle, err := os.CreateTemp("", "strategy-draft-report-*.json")
+	if err != nil {
+		_ = os.Remove(jobPath)
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: create report file: %v", asset.ErrCompileUnavailable, err)
+	}
+	reportPath := reportHandle.Name()
+	_ = reportHandle.Close()
+	defer func() { _ = os.Remove(reportPath) }()
+
+	deadline := c.cfg.Timeout + time.Minute
+	if c.cfg.ProcessTimeout > 0 && c.cfg.ProcessTimeout < deadline {
+		deadline = c.cfg.ProcessTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+
+	args := append(c.args(jobPath), "-draft", "-report", reportPath)
+	wait, err := c.cfg.Runner(runCtx, c.cfg.Bin, args, os.Environ())
+	if err != nil {
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: %v", asset.ErrCompileUnavailable, err)
+	}
+	waitErr := wait()
+
+	reportRaw, readErr := os.ReadFile(reportPath)
+	if readErr != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return asset.DraftCompileResult{}, fmt.Errorf("%w after %s: %v", ErrProcessTimeout, deadline, waitErr)
+		}
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: %v", asset.ErrCompileUnavailable, waitErr)
+	}
+	var report struct {
+		Results []draftOutcomeWire `json:"results"`
+	}
+	if err := json.Unmarshal(reportRaw, &report); err != nil {
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: decode draft report: %v", asset.ErrCompileUnavailable, err)
+	}
+	if len(report.Results) != 1 {
+		return asset.DraftCompileResult{}, fmt.Errorf("%w: draft report has %d results, want 1",
+			asset.ErrCompileUnavailable, len(report.Results))
+	}
+	out := report.Results[0]
+	if out.Error != "" {
+		return asset.DraftCompileResult{}, &asset.CompileDiagnostic{Code: out.ErrorCode, Message: out.Error}
+	}
+	return asset.DraftCompileResult{
+		ArtifactHash: out.ArtifactHash,
+		SizeBytes:    out.SizeBytes,
+		Imports:      out.Imports,
+		Exports:      out.Exports,
+		Log:          out.Log,
+		Toolchain:    out.Toolchain,
+	}, nil
+}
+
+// draftOutcomeWire 是 cmd/compiler `-draft -report` 的单条结果（字段名与
+// compilerjob.DraftOutcome 一致；同样不 import，只靠 JSON 契约）。
+type draftOutcomeWire struct {
+	Carrier      string   `json:"carrier"`
+	ABIVersion   string   `json:"abi_version"`
+	Entry        string   `json:"entry"`
+	Toolchain    string   `json:"toolchain"`
+	ArtifactHash string   `json:"artifact_hash"`
+	SizeBytes    int64    `json:"size_bytes"`
+	Imports      []string `json:"imports"`
+	Exports      []string `json:"exports"`
+	Log          string   `json:"log"`
+	ErrorCode    string   `json:"error_code"`
+	Error        string   `json:"error"`
+}
+
 // jobFile 是写给 cmd/compiler 的 job JSON（字段名与 compilerjob.Job 一致，
 // DisallowUnknownFields 下多一个字段就会整批拒）。
 type jobFile struct {

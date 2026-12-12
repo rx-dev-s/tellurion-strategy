@@ -21,6 +21,7 @@ var servedPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/strategies":                                {Roles: []string{"service"}},
 	"PUT /api/strategies/{id}/source":                     {Roles: []string{"service"}},
 	"POST /api/strategies/{id}/build":                     {Roles: []string{"service"}},
+	"POST /api/strategies/drafts/build":                   {Roles: []string{"service"}},
 	"POST /api/strategies/{id}/versions/{hash}/validate":  {Roles: []string{"service"}},
 	"POST /api/strategies/{id}/versions/{hash}/promote":   {Roles: []string{"service"}},
 	"POST /api/strategies/{id}/versions/{hash}/deprecate": {Roles: []string{"service"}},

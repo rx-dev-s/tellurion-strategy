@@ -72,6 +72,7 @@ func run(args []string) error {
 	maxAttempts := fs.Int("max-attempts", 3, "attempts per job before the terminal failed state (1 disables retries)")
 	retryBackoff := fs.Duration("retry-backoff", 2*time.Second, "delay between attempts of one job")
 	reportPath := fs.String("report", "", "optional path to write the JSON job report")
+	draft := fs.Bool("draft", false, "compile only: validate shape and write results to -report; never register artifacts")
 	var toolchainArgs repeatableFlag
 	var envAllow repeatableFlag
 	fs.Var(&toolchainArgs, "arg", "toolchain argument template (repeatable; must include {src}, {out} and -target=wasm-unknown; tinygo also requires -no-debug)")
@@ -136,6 +137,39 @@ func run(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	// draft 模式：只编译 + 形状校验，不登记、不碰内部端点（因此也不需要 token）。
+	// 结果写进 -report，由资产服务的 DraftBuild 端点同步读取。
+	if *draft {
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout+time.Minute)
+		defer cancel()
+		cfg := compilerjob.Config{Runner: runner, MemoryLimitBytes: *memoryLimit}
+		results := make([]compilerjob.DraftOutcome, 0, len(jobs))
+		failed := 0
+		for _, job := range jobs {
+			out := compilerjob.RunDraft(ctx, cfg, job)
+			if out.Error != "" {
+				failed++
+			}
+			results = append(results, out)
+		}
+		raw, err := json.MarshalIndent(struct {
+			Results []compilerjob.DraftOutcome `json:"results"`
+		}{results}, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode draft report: %w", err)
+		}
+		fmt.Println(string(raw))
+		if *reportPath != "" {
+			if err := os.WriteFile(*reportPath, append(raw, '\n'), 0o600); err != nil {
+				return fmt.Errorf("write draft report: %w", err)
+			}
+		}
+		if failed > 0 {
+			return fmt.Errorf("%d of %d draft builds failed", failed, len(jobs))
+		}
+		return nil
 	}
 
 	// 资产服务全鉴权部署下 `/internal/*` 只认 role=service：token 只从环境

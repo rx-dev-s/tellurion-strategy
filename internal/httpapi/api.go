@@ -143,6 +143,8 @@ func (a *API) register() {
 	a.mux.HandleFunc("POST /api/strategies", a.requireAuth(a.createDefinition))
 	a.mux.HandleFunc("PUT /api/strategies/{id}/source", a.requireAuth(a.putSource))
 	a.mux.HandleFunc("POST /api/strategies/{id}/build", a.requireAuth(a.submitBuild))
+	// draft：不落定义、同步返回形状结论（C3）。
+	a.mux.HandleFunc("POST /api/strategies/drafts/build", a.requireAuth(a.draftBuild))
 	a.mux.HandleFunc("POST /api/strategies/{id}/versions/{hash}/validate", a.requireAuth(a.validateVersion))
 	a.mux.HandleFunc("POST /api/strategies/{id}/versions/{hash}/deprecate", a.requireAuth(a.deprecate))
 	a.mux.HandleFunc("POST /api/strategies/{id}/versions/{hash}/promote", a.requireAuth(a.promote))
@@ -799,6 +801,51 @@ func (a *API) lifecycleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snapshot)
+}
+
+// ─── draft 编译（C3 可选子项，2026-12-12） ─────────────────────
+
+type draftBuildRequest struct {
+	Carrier    string `json:"carrier"`
+	ABIVersion string `json:"abi_version"`
+	Entry      string `json:"entry"`
+	Source     string `json:"source"`
+	Toolchain  string `json:"toolchain"`
+}
+
+// draftBuild 是「不落定义先拿编译反馈」的入口：service-only，同步返回形状结论。
+//
+// 失败不是 5xx：entry_export_missing / imports_not_allowed / source_compile_failed
+// 都是调用方输入的问题，按 400 + 机器可读 code 返回，生成循环据此自修正。
+func (a *API) draftBuild(w http.ResponseWriter, r *http.Request) {
+	var req draftBuildRequest
+	if !decodeJSON(w, r, asset.MaxSourceBytes+1<<10, &req) {
+		return
+	}
+	result, err := a.svc.DraftBuild(r.Context(), asset.DraftCompileRequest{
+		Carrier:    asset.Carrier(strings.TrimSpace(req.Carrier)),
+		ABIVersion: strings.TrimSpace(req.ABIVersion),
+		Entry:      strings.TrimSpace(req.Entry),
+		Source:     req.Source,
+		Toolchain:  strings.TrimSpace(req.Toolchain),
+	})
+	if err != nil {
+		var diag *asset.CompileDiagnostic
+		if errors.As(err, &diag) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": diag.Code, "error": diag.Message})
+			return
+		}
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"artifact_hash": result.ArtifactHash,
+		"size_bytes":    result.SizeBytes,
+		"imports":       result.Imports,
+		"exports":       result.Exports,
+		"compile_log":   result.Log,
+		"toolchain":     result.Toolchain,
+	})
 }
 
 // ─── 编解码与错误出口 ──────────────────────────────────────────

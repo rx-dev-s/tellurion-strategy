@@ -150,6 +150,15 @@ docker build -f Dockerfile.service -t tellurion-strategy:compiler .
 - `-compiler-env` 只透传**白名单里的名字**，值从 assetservice 进程环境取（`internal/compile#filteredEnv`）；
   容器以 `nobody` 运行，镜像已设 `HOME=/tmp`、`TMPDIR=/tmp`，否则 TinyGo 的 GOCACHE 无处可写。
 - `toolchain` 字段的合法值等于 `name + " " + version`（`tinygo 0.34.0`），不是 `tinygo`。
+- **draft 编译（C3，2026-12-12）**：`POST /api/strategies/drafts/build` 走同一条 exec 模型，
+  但以 `-draft -report` 同步取回结论（不登记、不落定义）。手工验证：
+
+  ```bash
+  curl -s -X POST http://127.0.0.1:8090/api/strategies/drafts/build \
+    -H 'Content-Type: application/json' \
+    -d '{"carrier":"wasm","abi_version":"on_bar/2","entry":"on_bar","source":"package main\nfunc on_bar(){}"}'
+  # 200 → artifact_hash / exports；入口名不对 → 400 + "entry_export_missing"
+  ```
 - **JWT 全闸部署（C6，2026-12-12）**：`/internal/*` 只认 `role=service`，编译进程回写必须带 token。
   token 只经环境变量注入（argv 会进进程列表）：
 

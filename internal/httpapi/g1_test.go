@@ -184,6 +184,7 @@ func TestServedPolicyIsServiceOnly(t *testing.T) {
 		"POST /internal/strategies/{id}/artifacts",
 		"POST /internal/strategies/{id}/builds/{job_id}",
 		"POST /api/strategies/{id}/definitions",
+		"POST /api/strategies/drafts/build",
 		"POST /api/strategy-definitions/{id}/freeze",
 		"POST /api/strategy-definitions/{id}/unfreeze",
 		"POST /api/strategy-lifecycle/{definition_hash}/transitions",

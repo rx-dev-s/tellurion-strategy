@@ -236,3 +236,104 @@ type artifactResponse struct {
 
 // ErrEmptyServiceResponse 是服务端 2xx 但响应里没有 artifact_hash——契约说谎。
 var ErrEmptyServiceResponse = errors.New("compiler: service returned an empty artifact_hash")
+
+// DraftOutcome 是 draft 编译的结果：编译 + 形状校验，**不登记、不落定义**。
+//
+// 生成循环靠它自我修正：拿到 artifact_hash 说明形状可编译，拿到
+// entry_export_missing / imports_not_allowed 就知道该改哪里，而不必先创建定义
+// 再轮询 build（C3 的可选子项，2026-12-12）。
+type DraftOutcome struct {
+	Carrier      string   `json:"carrier"`
+	ABIVersion   string   `json:"abi_version"`
+	Entry        string   `json:"entry"`
+	Toolchain    string   `json:"toolchain"`
+	ArtifactHash string   `json:"artifact_hash,omitempty"`
+	SizeBytes    int64    `json:"size_bytes,omitempty"`
+	Imports      []string `json:"imports,omitempty"`
+	Exports      []string `json:"exports,omitempty"`
+	Log          string   `json:"log,omitempty"`
+	ErrorCode    string   `json:"error_code,omitempty"`
+	Error        string   `json:"error,omitempty"`
+}
+
+// validateDraft 只校验 draft 需要的形状：没有 strategy_id / version_hash 也能跑。
+func (j Job) validateDraft() error {
+	carrier := asset.Carrier(j.Carrier)
+	if carrier != asset.CarrierWASM && carrier != asset.CarrierSO {
+		return fmt.Errorf("%w: carrier %q produces no artifact", asset.ErrUnsupportedCarrier, j.Carrier)
+	}
+	if strings.TrimSpace(j.Entry) == "" {
+		return fmt.Errorf("%w: entry is required", asset.ErrInvalidParameter)
+	}
+	if strings.TrimSpace(j.Source) == "" {
+		return asset.ErrSourceMissing
+	}
+	if int64(len(j.Source)) > asset.MaxSourceBytes {
+		return fmt.Errorf("%w: %d bytes > %d", asset.ErrSourceTooLarge, len(j.Source), asset.MaxSourceBytes)
+	}
+	return nil
+}
+
+// RunDraft 编译一次并做形状校验，失败按 error_code 归因返回（不返回 error：
+// 调用方要把归因写进报告，而不是把整个批次判死）。
+func RunDraft(ctx context.Context, cfg Config, job Job) DraftOutcome {
+	out := DraftOutcome{
+		Carrier:    job.Carrier,
+		ABIVersion: job.ABIVersion,
+		Entry:      job.Entry,
+	}
+	if cfg.Runner != nil {
+		out.Toolchain = cfg.Runner.ToolchainID()
+	}
+	fail := func(err error) DraftOutcome {
+		out.ErrorCode, out.Error = ErrorCodeFor(err), err.Error()
+		return out
+	}
+	if err := job.validateDraft(); err != nil {
+		return fail(err)
+	}
+	if cfg.Runner == nil {
+		return fail(asset.ErrCompileUnavailable)
+	}
+	limit := cfg.MemoryLimitBytes
+	if limit == 0 {
+		limit = asset.MaxMemoryLimitBytes
+	}
+
+	res, err := cfg.Runner.Compile(ctx, asset.CompileRequest{
+		Carrier:          asset.Carrier(job.Carrier),
+		ABIVersion:       job.ABIVersion,
+		Entry:            job.Entry,
+		Source:           job.Source,
+		MemoryLimitBytes: limit,
+	})
+	if err != nil {
+		return fail(err)
+	}
+
+	// 与资产服务登记时同一条 Verify：入口导出 / import 白名单 / 体积。
+	candidate := asset.Artifact{
+		ArtifactHash:     asset.ArtifactHash(res.Bytes),
+		Carrier:          asset.Carrier(job.Carrier),
+		ABIVersion:       job.ABIVersion,
+		Toolchain:        out.Toolchain,
+		SizeBytes:        int64(len(res.Bytes)),
+		MemoryLimitBytes: limit,
+		Imports:          res.Imports,
+		Bytes:            res.Bytes,
+	}
+	if err := asset.Verify(candidate, job.Entry); err != nil {
+		return fail(err)
+	}
+	exports, err := asset.WasmExports(res.Bytes)
+	if err != nil {
+		return fail(err)
+	}
+
+	out.ArtifactHash = string(candidate.ArtifactHash)
+	out.SizeBytes = candidate.SizeBytes
+	out.Imports = res.Imports
+	out.Exports = exports
+	out.Log = res.Log
+	return out
+}

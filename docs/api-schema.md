@@ -48,6 +48,7 @@ verified-by: 2026-12-08 V3 M3c T12——新增退役生命周期账两条端点�
 | POST | `/api/strategies` | 创建定义（carrier / abi_version / **scope** / capability / entry）→ 201 `{"id": ...}` |
 | PUT | `/api/strategies/{id}/source` | 上传源码 → 算 `version_hash` 并登记版本 → 200 `{"version_hash": ...}` |
 | POST | `/api/strategies/{id}/build` | 触发编译（异步 job）→ artifact + `artifact_hash` → 202 `{"job_id": ...}` |
+| POST | `/api/strategies/drafts/build` | 不落定义的同步编译（C3）：源码 + 载体元数据 → 200 `{artifact_hash, size_bytes, exports, imports, compile_log, toolchain}`；形状错误 400 + `error_code` |
 | POST | `/api/strategies/{id}/versions/{hash}/validate` | 静态校验（imports 白名单 / 体积 / 内存上限）→ 200 artifact 视图 |
 | POST | `/api/strategies/{id}/versions/{hash}/promote` | 标为可用（写 `active_version_hash` / `active_artifact_hash`）→ 200 artifact 视图；**替换线上基线**时必须在 body 携带 `shadow` 对照凭证（I-V25.P6） |
 | POST | `/api/strategies/{id}/versions/{hash}/deprecate` | 下线（不删，历史回测仍可解析）→ 200 artifact 视图 |
@@ -222,6 +223,7 @@ body 形状（可选；只在替换时必需）：
 | POST | `/api/strategies` | `service` |
 | PUT | `/api/strategies/{id}/source` | `service` |
 | POST | `/api/strategies/{id}/build` | `service` |
+| POST | `/api/strategies/drafts/build` | `service` |
 | POST | `/api/strategies/{id}/versions/{hash}/validate` | `service` |
 | POST | `/api/strategies/{id}/versions/{hash}/deprecate` | `service` |
 | POST | `/api/strategies/{id}/versions/{hash}/promote` | `service` |
@@ -587,6 +589,7 @@ QT-41b ③-⑤ 那句「Resolve/Fetch/Verify/Mount 分界」漏了 Compile 且�
 | 1 | `POST /api/strategies` | v1 | 400 `invalid_request` / `unsupported_carrier` / `invalid_abi_version` / `invalid_scope`；409 `strategy_exists` |
 | 2 | `PUT /api/strategies/{id}/source` | v1 | 400 `invalid_request` / `source_required`；404 `strategy_not_found`；409 `storage_unsupported`；413 `payload_too_large` |
 | 3 | `POST /api/strategies/{id}/build` | v1 | 400 `invalid_request` / `unsupported_carrier` / `unsupported_toolchain`；404 `version_not_found`；503 `compile_unavailable`。**builtin 恒 400**，文案指向 `validate → promote`（ADR-0006） |
+| 3b | `POST /api/strategies/drafts/build` | v1 | 请求 `{carrier, abi_version, entry, source, toolchain?}`；200 `{artifact_hash, size_bytes, imports, exports, compile_log, toolchain}`；400 `invalid_request` / `unsupported_carrier` / `unsupported_toolchain` / `entry_export_missing` / `imports_not_allowed` / `source_compile_failed`（draft 的建议码）/ `toolchain_failed`；413 `payload_too_large`；503 `compile_unavailable`。**不落定义、不登记 artifact、不写 build_jobs** |
 | 4 | `POST /api/strategies/{id}/versions/{hash}/validate` | v1 | 400 `invalid_request` / `unsupported_toolchain`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `artifact_invalid` / `imports_not_allowed`。**builtin 不产 404 `artifact_not_found`**：改校验定义 / 源 / capability 结构契约，回 200 且 `artifact_hash=""`（ADR-0006） |
 | 5 | `POST /api/strategies/{id}/versions/{hash}/promote` | v1 | 400 `invalid_request` / `actor_required` / `shadow_evidence_invalid`；401 `unauthenticated`；403 `forbidden`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `artifact_invalid` / `imports_not_allowed` / `invalid_transition` / `shadow_evidence_missing` / `shadow_in_sample` / `shadow_metrics_not_met` / `shadow_baseline_mismatch` / `shadow_candidate_mismatch` / `shadow_baseline_missing` / `baseline_history_gap`；500 `audit_failed`；503 `auth_unavailable`。**builtin 允许版本级激活**：只写 `active_version_hash`，回 200 且 `artifact_hash=""`（ADR-0006）；dsl / external 仍 400 `unsupported_carrier` |
 | 6 | `POST /api/strategies/{id}/versions/{hash}/deprecate` | v1 | 400 `invalid_request`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `invalid_transition` / **`strategy_frozen`**（V3 M2 T4：冻结期 deprecate 冻结版本；其余版本走 V2 语义） |
