@@ -78,6 +78,9 @@ func TestPinnedTinyGoArtifactIsOfflineVerifiable(t *testing.T) {
 
 // 真镜像编译：需要本机有 docker 且允许拉/用 tinygo/tinygo:0.34.0。
 // 默认 Skip；显式 STRATEGY_TINYGO_IMAGE=tinygo/tinygo:0.34.0 时运行。
+//
+// C4（2026-12-12）：`.github/workflows/tinygo-nightly.yml` 每天设置该变量并跑
+// 这条用例；job 里出现 `--- SKIP` 会直接失败 —— 这条腿不再「无人跑」。
 func TestCompile_RealTinyGoImage(t *testing.T) {
 	image := os.Getenv("STRATEGY_TINYGO_IMAGE")
 	if strings.TrimSpace(image) == "" {

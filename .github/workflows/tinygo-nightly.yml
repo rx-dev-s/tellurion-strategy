@@ -1,0 +1,42 @@
+name: TinyGo Nightly
+
+# C4（2026-12-12）：真 TinyGo 工具链腿不再「无人跑」。
+#
+# `internal/compile/real_test.go` 的 TestCompile_RealTinyGoImage 需要 docker +
+# 拉取 tinygo/tinygo:0.34.0 镜像（约 1GB）——放进每次 push 的 CI 代价过高，
+# 但它必须有一条**定期真跑**的腿，否则「artifact 可复现、与 lock 一致」只是
+# 本机一次性结论。这里按 nightly 跑，结果在 Actions 运行记录里可查。
+#
+# 手动触发：gh workflow run tinygo-nightly
+
+on:
+  schedule:
+    - cron: "0 18 * * *" # UTC 18:00 = 北京时间 02:00
+  workflow_dispatch:
+
+jobs:
+  tinygo:
+    name: Real TinyGo compile（pinned image）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      STRATEGY_TINYGO_IMAGE: tinygo/tinygo:0.34.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.11"
+          cache: true
+
+      # 先单独确认 docker 可用：不可用时直接红，而不是让下面那条用例 skip 成「通过」。
+      - name: Docker available
+        run: docker version
+
+      - name: Compile with pinned TinyGo image
+        run: |
+          out="$(go test ./internal/compile -run '^TestCompile_RealTinyGoImage$' -count=1 -v 2>&1)"
+          echo "$out"
+          if echo "$out" | grep -q -- '--- SKIP'; then
+            echo "real TinyGo leg was skipped; a skip is not a pass"
+            exit 1
+          fi
