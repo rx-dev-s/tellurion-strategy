@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"tellurion-strategy/internal/asset"
+
+	contracts "github.com/ruoxizhnya/tellurion-contracts/engine"
 )
 
 // BuildReporter 把队列的 running / 终态回写到资产服务。
@@ -102,6 +104,10 @@ func ErrorCodeFor(err error) string {
 	switch {
 	case errors.Is(err, asset.ErrCompileUnavailable):
 		return asset.ErrorCodeCompileUnavailable
+	case errors.Is(err, contracts.ErrImportNotWhitelisted):
+		// C3：import 越界优先于「工具链失败」——它也是编译成功之后才被发现，
+		// 但调用方要改的是依赖，不是工具链。
+		return asset.ErrorCodeImportsNotAllowed
 	case errors.Is(err, asset.ErrToolchainFailed):
 		return asset.ErrorCodeToolchainFailed
 	case errors.Is(err, asset.ErrSourceTooLarge), errors.Is(err, asset.ErrArtifactTooLarge):

@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"tellurion-strategy/internal/asset"
+
+	contracts "github.com/ruoxizhnya/tellurion-contracts/engine"
 )
 
 // ─── StatusReporter：内部端点的 wire 形状 ──────────────────────
@@ -139,6 +141,9 @@ func TestErrorCodeFor(t *testing.T) {
 			asset.ErrorCodeToolchainFailed},
 		{"entry export missing", fmt.Errorf("%w: %q", asset.ErrEntryExportMissing, "on_bar"),
 			asset.ErrorCodeEntryExportMissing},
+		// C3：import 越界与工具链失败分开归因（2026-12-12 真栈补：原先落在 compile_failed）。
+		{"imports not allowed", fmt.Errorf("%w: wasi_snapshot_preview1.fd_write",
+			contracts.ErrImportNotWhitelisted), asset.ErrorCodeImportsNotAllowed},
 		// 服务端拒绝优先透传它自己的 wire code（校验真相源在服务端）。
 		{"service rejection passthrough", &ServiceRejection{
 			Status: 409, Code: asset.ErrorCodeEntryExportMissing, Message: "entry on_bar missing",

@@ -275,8 +275,8 @@ body 形状（可选；只在替换时必需）：
 >
 > C3（2026-12-12）：`entry_export_missing` = 编译成功但请求的 `entry` 不在 wasm 导出表里；
 > `toolchain_failed` = 工具链进程非零退出 / 产物缺失；`imports_not_allowed` = import 越界
-> （服务端 Verify 的既有 wire code，编译器原样透传）。这三条让生成循环能区分「改入口 / 改 import /
-> 换工具链」，不必解析 `error` 文案。
+> （与 `validate` / 登记端点的 409 同一个 wire 词，编译器把 `contracts.ErrImportNotWhitelisted`
+> 映射成它，不新造拼写）。这三条让生成循环能区分「改入口 / 改 import / 换工具链」，不必解析 `error` 文案。
 > 它与 HTTP 错误码不是一回事：503 `compile_unavailable` 表示「服务没装配/启动不了编译器」，作业里的
 > `error_code=compile_failed` 表示「编译器跑了但这次编译失败」，`compile_timeout` 表示「子进程超过硬上界被杀」
 > （SVC-STRAT-G4 新增，属 §4.1 的 MINOR 加码）；调用方据此区分。

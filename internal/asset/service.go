@@ -217,6 +217,12 @@ const (
 	// ErrorCodeToolchainFailed 是工具链进程非零退出 / 产物缺失（C3）：与
 	// compile_failed 分开，调用方按「换工具链 / 看日志」处置。
 	ErrorCodeToolchainFailed = "toolchain_failed"
+	// ErrorCodeImportsNotAllowed 是「编译成功但 wasm 引入了 env 白名单之外的
+	// import」（C3）：调用方要改的是源码依赖，不是重试编译。2026-12-12 真栈补：
+	// 此前这类失败落在 compile_failed，生成循环无法与语法错区分。取值与
+	// `POST .../validate`、`POST /internal/.../artifacts` 已有的 409
+	// `imports_not_allowed` 同一个 wire 词，不新造第二套拼写。
+	ErrorCodeImportsNotAllowed = "imports_not_allowed"
 )
 
 // BuildJobReport 是编译进程经内部端点回写的一次状态变更。
