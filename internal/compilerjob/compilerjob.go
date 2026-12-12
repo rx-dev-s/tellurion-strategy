@@ -143,8 +143,7 @@ func Run(ctx context.Context, cfg Config, job Job) (asset.Artifact, error) {
 		return asset.Artifact{}, fmt.Errorf("%w: read registration response: %v", asset.ErrArtifactFetchFailed, err)
 	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return asset.Artifact{}, fmt.Errorf("%w: register artifact: HTTP %d: %s",
-			asset.ErrArtifactFetchFailed, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return asset.Artifact{}, parseServiceRejection(resp.StatusCode, raw)
 	}
 
 	var registered artifactResponse
@@ -170,6 +169,41 @@ func Run(ctx context.Context, cfg Config, job Job) (asset.Artifact, error) {
 		Imports:          registered.Imports,
 		Status:           asset.Status(registered.Status),
 	}, nil
+}
+
+// ServiceRejection 是资产服务以非 2xx 拒绝登记时带回的 wire 归因码。
+//
+// C3：校验的真相源在资产服务（它跑 Verify），编译器不重复判断，只把服务端
+// 的 code 原样透传成作业终态的 error_code。Unwrap 到 ErrArtifactFetchFailed
+// 保留既有调用方语义（`errors.Is(err, asset.ErrArtifactFetchFailed)` 仍成立）。
+type ServiceRejection struct {
+	Status  int
+	Code    string
+	Message string
+	Raw     string
+}
+
+func (e *ServiceRejection) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("register artifact: HTTP %d: %s: %s", e.Status, e.Code, e.Message)
+	}
+	return fmt.Sprintf("register artifact: HTTP %d: %s", e.Status, e.Raw)
+}
+
+// Unwrap 让拒绝仍是一个「取件 / 登记失败」。
+func (e *ServiceRejection) Unwrap() error { return asset.ErrArtifactFetchFailed }
+
+func parseServiceRejection(status int, raw []byte) *ServiceRejection {
+	rej := &ServiceRejection{Status: status, Raw: strings.TrimSpace(string(raw))}
+	var body struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &body); err == nil {
+		rej.Code = strings.TrimSpace(body.Code)
+		rej.Message = strings.TrimSpace(body.Error)
+	}
+	return rej
 }
 
 type registerRequest struct {

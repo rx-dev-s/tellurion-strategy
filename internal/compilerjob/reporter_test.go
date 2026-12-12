@@ -134,6 +134,15 @@ func TestErrorCodeFor(t *testing.T) {
 		{"artifact too large", asset.ErrArtifactTooLarge, asset.ErrorCodePayloadTooLarge},
 		{"hash mismatch", asset.ErrArtifactHashMismatch, asset.ErrorCodeArtifactInvalid},
 		{"invalid artifact", asset.ErrInvalidArtifact, asset.ErrorCodeArtifactInvalid},
+		// C3：工具链自身失败与源码形状错误分开归因。
+		{"toolchain failed", fmt.Errorf("%w: %w: exit 2", asset.ErrCompileFailed, asset.ErrToolchainFailed),
+			asset.ErrorCodeToolchainFailed},
+		{"entry export missing", fmt.Errorf("%w: %q", asset.ErrEntryExportMissing, "on_bar"),
+			asset.ErrorCodeEntryExportMissing},
+		// 服务端拒绝优先透传它自己的 wire code（校验真相源在服务端）。
+		{"service rejection passthrough", &ServiceRejection{
+			Status: 409, Code: asset.ErrorCodeEntryExportMissing, Message: "entry on_bar missing",
+		}, asset.ErrorCodeEntryExportMissing},
 		{"unknown", errors.New("something else"), asset.ErrorCodeCompileFailed},
 	}
 	for _, tc := range tests {

@@ -945,6 +945,8 @@ func classify(err error) (int, string) {
 
 	case errors.Is(err, contracts.ErrImportNotWhitelisted):
 		return http.StatusConflict, "imports_not_allowed"
+	case errors.Is(err, asset.ErrEntryExportMissing):
+		return http.StatusConflict, "entry_export_missing"
 	case errors.Is(err, asset.ErrArtifactHashMismatch), errors.Is(err, asset.ErrInvalidArtifact):
 		return http.StatusConflict, "artifact_invalid"
 	case errors.Is(err, asset.ErrStorageUnsupported):

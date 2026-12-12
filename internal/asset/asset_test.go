@@ -15,9 +15,15 @@ import (
 
 // ─── 测试替身与语料 ────────────────────────────────────────────
 
-// wasmWithImports 造一个最小的合法 wasm：magic + version + import section。
-// 每个 import 写成 `module.field`。
+// wasmWithImports 造一个最小的合法 wasm：magic + version + import section +
+// 导出 `OnBar`（Verify 的入口门要求入口在导出表里）。每个 import 写成
+// `module.field`。
 func wasmWithImports(imports ...string) []byte {
+	return appendExportSection(wasmWithImportsOnly(imports...), "OnBar")
+}
+
+// wasmWithImportsOnly 只有 import section，供只关心 import 解析的用例使用。
+func wasmWithImportsOnly(imports ...string) []byte {
 	var payload []byte
 	payload = appendULEB(payload, uint64(len(imports)))
 	for _, imp := range imports {
@@ -35,6 +41,20 @@ func wasmWithImports(imports ...string) []byte {
 	binary.LittleEndian.PutUint32(version[:], 1)
 	out = append(out, version[:]...)
 	out = append(out, wasmImportSectionID)
+	out = appendULEB(out, uint64(len(payload)))
+	return append(out, payload...)
+}
+
+// appendExportSection 在已有字节后追加一个 export section。
+func appendExportSection(out []byte, names ...string) []byte {
+	var payload []byte
+	payload = appendULEB(payload, uint64(len(names)))
+	for _, name := range names {
+		payload = appendName(payload, name)
+		payload = append(payload, 0x00)  // kind: func
+		payload = appendULEB(payload, 0) // index
+	}
+	out = append(out, wasmExportSectionID)
 	out = appendULEB(out, uint64(len(payload)))
 	return append(out, payload...)
 }
@@ -385,7 +405,7 @@ func TestWasmImports_FailsClosedOnMalformedBytes(t *testing.T) {
 		"bad magic":    []byte("NOPE\x01\x00\x00\x00"),
 		"bad version":  append(append([]byte(nil), wasmWithImports()...)[:4], 9, 0, 0, 0, 2, 0),
 		"truncated":    []byte("\x00asm\x01\x00\x00\x00\x02\xff"),
-		"unknown kind": func() []byte { b := wasmWithImports("env.get_bar"); b[len(b)-2] = 0x09; return b }(),
+		"unknown kind": func() []byte { b := wasmWithImportsOnly("env.get_bar"); b[len(b)-2] = 0x09; return b }(),
 	}
 	for name, b := range cases {
 		t.Run(name, func(t *testing.T) {

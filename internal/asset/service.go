@@ -211,6 +211,12 @@ const (
 	// （SVC-STRAT-G4）。它与 compile_failed 分开：前者是「作业没跑完」，后者是
 	// 「编译器跑了但这次编译失败」，调用方的处置不同（重投 vs 改源码）。
 	ErrorCodeCompileTimeout = "compile_timeout"
+	// ErrorCodeEntryExportMissing 是「编译成功但入口不在导出表里」（C3）：
+	// 生成循环据此改入口名 / 补导出，而不是去改语法。
+	ErrorCodeEntryExportMissing = "entry_export_missing"
+	// ErrorCodeToolchainFailed 是工具链进程非零退出 / 产物缺失（C3）：与
+	// compile_failed 分开，调用方按「换工具链 / 看日志」处置。
+	ErrorCodeToolchainFailed = "toolchain_failed"
 )
 
 // BuildJobReport 是编译进程经内部端点回写的一次状态变更。

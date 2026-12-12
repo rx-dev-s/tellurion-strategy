@@ -87,15 +87,27 @@ func (r *StatusReporter) Report(ctx context.Context, job Job, state, artifactHas
 }
 
 // ErrorCodeFor 把编译链路的错误映射成机器可读归因码（wire `error_code`）。
+//
+// C3（2026-12-12）：先看服务端拒绝自带的 wire code —— 资产服务是校验的真相源
+// （它跑 Verify），把它的 code 原样透传比在编译器侧猜更准；工具链进程自身失败
+// 则归 `toolchain_failed`，与「源码形状不对」分开。
 func ErrorCodeFor(err error) string {
 	if err == nil {
 		return ""
 	}
+	var rejection *ServiceRejection
+	if errors.As(err, &rejection) && rejection.Code != "" {
+		return rejection.Code
+	}
 	switch {
 	case errors.Is(err, asset.ErrCompileUnavailable):
 		return asset.ErrorCodeCompileUnavailable
+	case errors.Is(err, asset.ErrToolchainFailed):
+		return asset.ErrorCodeToolchainFailed
 	case errors.Is(err, asset.ErrSourceTooLarge), errors.Is(err, asset.ErrArtifactTooLarge):
 		return asset.ErrorCodePayloadTooLarge
+	case errors.Is(err, asset.ErrEntryExportMissing):
+		return asset.ErrorCodeEntryExportMissing
 	case errors.Is(err, asset.ErrArtifactHashMismatch), errors.Is(err, asset.ErrInvalidArtifact):
 		return asset.ErrorCodeArtifactInvalid
 	default:

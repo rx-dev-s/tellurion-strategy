@@ -106,11 +106,40 @@ func Verify(a Artifact, entry string) error {
 	if a.Carrier != CarrierWASM {
 		return nil
 	}
+	// 入口必须真的在导出表里：编译成功 ≠ 可挂载。缺入口是生成循环最常见的
+	// 形状错误，单独成码（ErrEntryExportMissing）而不是并进「编译失败」。
+	exports, err := WasmExports(a.Bytes)
+	if err != nil {
+		return err
+	}
+	if err := requireEntryExport(exports, entry); err != nil {
+		return err
+	}
 	policy, err := ImportPolicyFor(a.ABIVersion)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidABIVersion, err)
 	}
 	return policy.Validate(a.Imports)
+}
+
+// requireEntryExport 判定 entry 是否出现在 wasm 导出表里。
+//
+// 只校验请求的那一个入口（宿主按定义里的 entry 挂载）；`initialize` /
+// `finalize` 之类的辅助导出不影响判定 —— 把它们做成硬要求会误伤手工制品。
+func requireEntryExport(exports []string, entry string) error {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return fmt.Errorf("%w: entry is empty", ErrEntryExportMissing)
+	}
+	for _, name := range exports {
+		if name == entry {
+			return nil
+		}
+	}
+	if len(exports) == 0 {
+		return fmt.Errorf("%w: %q (module exports nothing)", ErrEntryExportMissing, entry)
+	}
+	return fmt.Errorf("%w: %q (exports: %s)", ErrEntryExportMissing, entry, strings.Join(exports, ", "))
 }
 
 // normalizeImports 让 artifact.Imports 以字节里的 import section 为准。

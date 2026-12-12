@@ -44,6 +44,15 @@ var (
 	ErrArtifactConflict = errors.New("strategy: artifact conflicts with the registered row")
 	// ErrInvalidArtifact 是 artifact 元数据不自洽。
 	ErrInvalidArtifact = errors.New("strategy: invalid artifact")
+	// ErrEntryExportMissing 是 wasm 字节里没有定义请求的入口导出。
+	//
+	// 单独成码（C3，2026-12-12）：生成循环要能一眼区分「源码编译不过」与
+	// 「编译过了但入口名不对」，前者改语法、后者改入口或导出。
+	ErrEntryExportMissing = errors.New("strategy: entry is not exported by the wasm module")
+	// ErrToolchainFailed 是工具链进程非零退出 / 产物缺失。
+	//
+	// 与 ErrCompileFailed 是包含关系（本哨兵更具体），错误码映射优先取本哨兵。
+	ErrToolchainFailed = errors.New("strategy: toolchain execution failed")
 
 	// ErrArtifactFetchFailed 是取字节失败（与「没有这行」区分）。
 	ErrArtifactFetchFailed = errors.New("strategy: artifact fetch failed")

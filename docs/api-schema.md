@@ -265,7 +265,12 @@ body 形状（可选；只在替换时必需）：
 > `succeeded` 必须带 64 位小写 hex `artifact_hash`，且该 artifact 行已登记并属于同一 `(strategy, version, toolchain)`，
 > 否则 409 `artifact_invalid`。`failed` 的 `error_code` 缺省 `compile_failed`。job 不存在或不属于路径 id → 404 `job_not_found`（不跨策略枚举）。
 >
-> **`error_code`（机器可读归因，随 BuildJob 返回）**：`compile_failed` / `compile_unavailable` / `payload_too_large` / `artifact_invalid` / `compile_timeout`。
+> **`error_code`（机器可读归因，随 BuildJob 返回）**：`compile_failed` / `compile_unavailable` / `payload_too_large` / `artifact_invalid` / `compile_timeout` / `entry_export_missing` / `toolchain_failed` / `imports_not_allowed`。
+>
+> C3（2026-12-12）：`entry_export_missing` = 编译成功但请求的 `entry` 不在 wasm 导出表里；
+> `toolchain_failed` = 工具链进程非零退出 / 产物缺失；`imports_not_allowed` = import 越界
+> （服务端 Verify 的既有 wire code，编译器原样透传）。这三条让生成循环能区分「改入口 / 改 import /
+> 换工具链」，不必解析 `error` 文案。
 > 它与 HTTP 错误码不是一回事：503 `compile_unavailable` 表示「服务没装配/启动不了编译器」，作业里的
 > `error_code=compile_failed` 表示「编译器跑了但这次编译失败」，`compile_timeout` 表示「子进程超过硬上界被杀」
 > （SVC-STRAT-G4 新增，属 §4.1 的 MINOR 加码）；调用方据此区分。
@@ -589,7 +594,7 @@ QT-41b ③-⑤ 那句「Resolve/Fetch/Verify/Mount 分界」漏了 Compile 且�
 | 8 | `GET /api/strategies/{id}/builds/{job_id}` | v1 | 404 `job_not_found` |
 | 9 | `GET /api/strategies/{id}/resolve` | v1 | 400 `invalid_request`（坏 ref）；404 `strategy_not_found` / `version_not_found` / `no_active_version` / `artifact_not_found` |
 | 10 | `GET /api/strategies/{id}/versions/{hash}/artifact` | v1 | 400 `invalid_request`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `storage_unsupported` |
-| 11 | `POST /internal/strategies/{id}/artifacts` | v1 | 400 `invalid_request`；401 `unauthenticated`；403 `forbidden`；404 `strategy_not_found` / `version_not_found`；409 `conflict` / `artifact_invalid` / `imports_not_allowed`；413 `payload_too_large`；503 `auth_unavailable` |
+| 11 | `POST /internal/strategies/{id}/artifacts` | v1 | 400 `invalid_request`；401 `unauthenticated`；403 `forbidden`；404 `strategy_not_found` / `version_not_found`；409 `conflict` / `artifact_invalid` / `entry_export_missing` / `imports_not_allowed`；413 `payload_too_large`；503 `auth_unavailable` |
 | 12 | `POST /internal/strategies/{id}/builds/{job_id}` | v1 | 400 `invalid_request`；401 `unauthenticated`；403 `forbidden`；404 `job_not_found`；409 `invalid_transition` / `artifact_invalid`；503 `auth_unavailable` |
 | 13 | `GET /healthz` | v1 | 仅 200（探针不限流） |
 | 14 | `GET /readyz` | v1 | 503（`status=not_ready`，探针不限流；不是 wire code） |

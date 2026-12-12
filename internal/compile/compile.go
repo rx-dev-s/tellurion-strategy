@@ -166,17 +166,16 @@ func (r *Runner) Compile(ctx context.Context, req asset.CompileRequest) (asset.C
 	if runErr != nil {
 		log := strings.TrimSpace(logBuf.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return asset.CompileResult{}, fmt.Errorf("%w: toolchain %s timed out after %s; log: %s",
-				asset.ErrCompileFailed, r.cfg.ToolchainID(), r.cfg.Timeout, log)
+			return asset.CompileResult{}, toolchainError("toolchain %s timed out after %s; log: %s",
+				r.cfg.ToolchainID(), r.cfg.Timeout, log)
 		}
-		return asset.CompileResult{}, fmt.Errorf("%w: toolchain %s: %v; log: %s",
-			asset.ErrCompileFailed, r.cfg.ToolchainID(), runErr, log)
+		return asset.CompileResult{}, toolchainError("toolchain %s: %v; log: %s",
+			r.cfg.ToolchainID(), runErr, log)
 	}
 
 	info, err := os.Stat(outPath)
 	if err != nil {
-		return asset.CompileResult{}, fmt.Errorf("%w: artifact was not produced at {out}: %v",
-			asset.ErrCompileFailed, err)
+		return asset.CompileResult{}, toolchainError("artifact was not produced at {out}: %v", err)
 	}
 	if info.Size() > r.cfg.MaxBytes {
 		return asset.CompileResult{}, fmt.Errorf("%w: %d bytes > %d",
@@ -184,9 +183,15 @@ func (r *Runner) Compile(ctx context.Context, req asset.CompileRequest) (asset.C
 	}
 	bytesOut, err := os.ReadFile(outPath)
 	if err != nil {
-		return asset.CompileResult{}, fmt.Errorf("%w: read artifact: %v", asset.ErrCompileFailed, err)
+		return asset.CompileResult{}, toolchainError("read artifact: %v", err)
 	}
 	return asset.CompileResult{Bytes: bytesOut, Log: strings.TrimSpace(logBuf.String())}, nil
+}
+
+// toolchainError 同时满足 ErrCompileFailed 与 ErrToolchainFailed：前者是既有
+// 编译失败的族，后者让作业终态能归到 `toolchain_failed`（C3）。
+func toolchainError(format string, args ...any) error {
+	return fmt.Errorf("%w: %w: %s", asset.ErrCompileFailed, asset.ErrToolchainFailed, fmt.Sprintf(format, args...))
 }
 
 // filteredEnv 只保留白名单里的变量（空白名单 = 空环境）。

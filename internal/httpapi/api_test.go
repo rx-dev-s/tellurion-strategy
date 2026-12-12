@@ -42,7 +42,17 @@ func wasmWithImports(imports ...string) []byte {
 	out = append(out, version[:]...)
 	out = append(out, 2) // import section
 	out = appendULEB(out, uint64(len(payload)))
-	return append(out, payload...)
+	out = append(out, payload...)
+	// export section：导出测试定义使用的入口名 `OnBar` —— Verify 要求入口真的
+	// 在导出表里（C3），否则这批 HTTP 用例会在登记处被拒。
+	var exp []byte
+	exp = appendULEB(exp, 1)
+	exp = appendName(exp, "OnBar")
+	exp = append(exp, 0x00)  // kind: func
+	exp = appendULEB(exp, 0) // index
+	out = append(out, 7)     // export section
+	out = appendULEB(out, uint64(len(exp)))
+	return append(out, exp...)
 }
 
 func appendULEB(dst []byte, v uint64) []byte {
