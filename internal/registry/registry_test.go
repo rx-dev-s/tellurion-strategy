@@ -87,7 +87,16 @@ func wasmWithImports(imports ...string) []byte {
 	out = append(out, version[:]...)
 	out = append(out, 2) // import section
 	out = appendULEB(out, uint64(len(payload)))
-	return append(out, payload...)
+	out = append(out, payload...)
+	// export section：导出定义里的入口 `OnBar`（Verify 的入口门，C3）。
+	var exp []byte
+	exp = appendULEB(exp, 1)
+	exp = appendName(exp, "OnBar")
+	exp = append(exp, 0x00)  // kind: func
+	exp = appendULEB(exp, 0) // index
+	out = append(out, 7)     // export section
+	out = appendULEB(out, uint64(len(exp)))
+	return append(out, exp...)
 }
 
 func appendULEB(dst []byte, v uint64) []byte {
