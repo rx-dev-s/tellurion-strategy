@@ -186,6 +186,9 @@ func run(args []string) error {
 		// 资产服务签发的 job_id 非空时，running / 终态经内部端点回写；
 		// 空 job_id 的旧用法不上报（见 StatusReporter.Report）。
 		Reporter: &compilerjob.StatusReporter{AssetURL: *assetURL, Token: token},
+		// 登记 artifact 走的是另一条内部调用：全鉴权部署下必须同样带 token，
+		// 否则编译成功也会 401（真容器实测）。
+		Token: token,
 	}, compilerjob.QueueOptions{
 		Workers:     *workers,
 		MaxAttempts: *maxAttempts,

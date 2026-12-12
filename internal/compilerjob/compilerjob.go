@@ -66,6 +66,11 @@ type Config struct {
 	HTTPClient       *http.Client
 	// Reporter 是作业状态回写面（可选）：nil 时队列只在进程内记录状态。
 	Reporter BuildReporter
+	// Token 是资产服务写端点的 service token（`/internal/*` 在全鉴权部署下
+	// 只认 role=service）。**登记与回写两条内部调用都要带**：漏了登记，
+	// 编译成功也会在登记时 401 被收口成 failed（2026-12-12 真容器实测）。
+	// 空 token 不是错误：无 secret 部署不校验。
+	Token string
 }
 
 // Run 执行一次编译并登记，返回服务端落库后的 artifact 行。
@@ -128,6 +133,9 @@ func Run(ctx context.Context, cfg Config, job Job) (asset.Artifact, error) {
 		return asset.Artifact{}, fmt.Errorf("compiler: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token := strings.TrimSpace(cfg.Token); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	client := cfg.HTTPClient
 	if client == nil {

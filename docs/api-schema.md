@@ -233,11 +233,15 @@ body 形状（可选；只在替换时必需）：
 
 - 凭证：`Authorization: Bearer <access token>`（service token = kit `IssueServiceToken`，`role=service`）。
   无 token / 坏 token / 用 refresh token → 401 `unauthenticated`；角色不对 → 403 `forbidden`。
-- **编译进程的 token 来源（C6，2026-12-12）**：`cmd/compiler` 回写两条 `/internal/*` 时，token 只从
-  环境变量 `STRATEGY_COMPILER_ASSET_TOKEN` 读取（**不做 flag**：argv 会出现在进程列表）。
+- **编译进程的 token 来源（C6，2026-12-12）**：`cmd/compiler` 访问两条 `/internal/*`——**登记 artifact**
+  （`POST /internal/strategies/{id}/artifacts`）与**回写作业状态**（`POST /internal/strategies/{id}/builds/{job_id}`）——
+  时，token 都只从环境变量 `STRATEGY_COMPILER_ASSET_TOKEN` 读取（**不做 flag**：argv 会出现在进程列表）。
   无 secret 部署留空照旧；JWT 全闸部署必须由 assetservice 的环境注入，`compilerclient`
-  以 `os.Environ()` 启动子进程，变量随之可达。空 token 在全闸部署下会在回写时 401，作业被收口成
-  `failed`（不静默、不重试成死循环）。签发：`tools/issue_service_token.go -sub service:compiler`。
+  以 `os.Environ()` 启动子进程，变量随之可达。**两条都要带**：2026-12-12 真容器实测过只给回写带 token 的形态——
+  编译成功后在登记处拿到 `register artifact: HTTP 401: unauthenticated`，作业被收口成 `failed`；
+  `internal/compilerjob` 的 `TestRun_RegistrationCarriesServiceToken` 钉住登记侧必须带 token。
+  空 token 在全闸部署下会在登记 / 回写时 401，作业收口成 `failed`（不静默、不重试成死循环）。
+  签发：`tools/issue_service_token.go -sub service:compiler`。
 - 其余**读端点**（`versions` / `promotions` / `builds/{job_id}` / `resolve` / `artifact` / `strategy-definitions` /
   `frozen-state` / `strategy-lifecycle`）保持公开，靠端口隔离
   （默认 `127.0.0.1:8090`，只在集群内/回环）。读面不带写入能力，加闸只会让 core / UI 的读链路无故要 token；

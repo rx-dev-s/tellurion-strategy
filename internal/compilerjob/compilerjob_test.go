@@ -341,6 +341,73 @@ func TestRun_DetectsLyingService(t *testing.T) {
 	})
 }
 
+// TestRun_RegistrationCarriesServiceToken 钉住「登记 artifact 也要带 service token」。
+//
+// 全鉴权部署下 `/internal/*` 只认 role=service；如果只给状态回写带 token、
+// 登记不带，编译成功也会在登记时 401 并被收口成 failed——2026-12-12 真容器
+// 实测（`register artifact: HTTP 401: unauthenticated`）。这条用例就是那次
+// 缺口的复现：去掉 Run 里的 Authorization 头，子用例一即变红。
+func TestRun_RegistrationCarriesServiceToken(t *testing.T) {
+	const token = "svc-token-for-registration"
+	wasm := wasmWithImports("env.get_bar")
+	job := Job{
+		StrategyID: "st_1", VersionHash: strings.Repeat("a", 64),
+		Carrier: "wasm", ABIVersion: "on_bar/2", Entry: "on_bar", Source: "package strategy",
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"no valid credentials","code":"unauthenticated"}`))
+			return
+		}
+		var req registerRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"strategy_id":        req.StrategyID,
+			"version_hash":       req.VersionHash,
+			"artifact_hash":      req.ArtifactHash,
+			"carrier":            req.Carrier,
+			"abi_version":        req.ABIVersion,
+			"toolchain":          req.Toolchain,
+			"size_bytes":         req.SizeBytes,
+			"memory_limit_bytes": req.MemoryLimitBytes,
+			"status":             "built",
+		})
+	})
+
+	t.Run("token present succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+		artifact, err := Run(context.Background(), Config{
+			AssetURL: srv.URL, Runner: &fakeRunner{bytes: wasm}, Token: token,
+		}, job)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if artifact.ArtifactHash != asset.ArtifactHash(wasm) {
+			t.Fatalf("artifact_hash = %s", artifact.ArtifactHash)
+		}
+	})
+
+	t.Run("token missing is rejected", func(t *testing.T) {
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+		_, err := Run(context.Background(), Config{
+			AssetURL: srv.URL, Runner: &fakeRunner{bytes: wasm},
+		}, job)
+		var rejection *ServiceRejection
+		if !errors.As(err, &rejection) || rejection.Code != "unauthenticated" {
+			t.Fatalf("err = %v, want ServiceRejection unauthenticated", err)
+		}
+	})
+}
+
 func TestRun_UnreachableService(t *testing.T) {
 	fx := newFixture(t)
 	srv := httptest.NewServer(http.NotFoundHandler())
