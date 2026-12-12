@@ -57,6 +57,11 @@ func (r V2GateResult) Promote() bool { return r.Decision == V2GatePassed }
 
 // EvaluateV2Gate 判定一次 V2 门禁（纯函数，不做 IO）。
 //
+// ⚠️ 未接线（E2 裁决，2026-12-12）：本仓当前**没有任何生产调用方**——V2 参数包
+// 的登记/发布链路尚未调用它。本函数与其单测只证明「判定逻辑本身正确」，
+// **不得**作为「V2 门禁已生效」的关闭证据。接线点与重开条件见本仓
+// `docs/TASKS.md` 的 E2 条目。
+//
 // 当前只有两条可达路径，都返回 `undecidable`：
 //   - 参数包缺失 / 没有身份 hash ⇒ 点名 `v2_parameter_pack`；
 //   - 参数包在场但判定口径未落地（`I-V42.P1~P3`）⇒ 点名 `v2_gate_criteria`。
