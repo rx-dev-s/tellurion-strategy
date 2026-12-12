@@ -150,6 +150,18 @@ docker build -f Dockerfile.service -t tellurion-strategy:compiler .
 - `-compiler-env` 只透传**白名单里的名字**，值从 assetservice 进程环境取（`internal/compile#filteredEnv`）；
   容器以 `nobody` 运行，镜像已设 `HOME=/tmp`、`TMPDIR=/tmp`，否则 TinyGo 的 GOCACHE 无处可写。
 - `toolchain` 字段的合法值等于 `name + " " + version`（`tinygo 0.34.0`），不是 `tinygo`。
+- **JWT 全闸部署（C6，2026-12-12）**：`/internal/*` 只认 `role=service`，编译进程回写必须带 token。
+  token 只经环境变量注入（argv 会进进程列表）：
+
+  ```bash
+  # core 仓签发（sub 必须是 service:<repo>）
+  STRATEGY_COMPILER_ASSET_TOKEN=$(go run tools/issue_service_token.go -sub service:compiler -ttl 720h)
+  export STRATEGY_COMPILER_ASSET_TOKEN
+  ```
+
+  `compilerclient` 用 `os.Environ()` 启动 `cmd/compiler`，变量随之可达子进程；
+  `cmd/compiler` 启动时会打印 `asset token present|absent`（只打存在性）。
+  无 secret 部署留空即可；全闸部署留空会在回写时 401，作业收口成 `failed`。
 
 ## 2. 看编译 job 状态
 

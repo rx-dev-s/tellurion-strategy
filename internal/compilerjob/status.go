@@ -25,8 +25,14 @@ type BuildReporter interface {
 // StatusReporter 经内部端点 POST /internal/strategies/{id}/builds/{job_id}
 // 回写作业状态。Job.JobID 为空时跳过——现有一批 job 文件的用法不依赖资产
 // 服务签发的 job_id，不能因为没上报就不编译。
+//
+// Token 是资产服务写端点的 service token（`/internal/*` 在全鉴权部署下只认
+// `role=service`）。空 token 不是错误：无 secret 部署不校验，全鉴权部署会在
+// 回写时拿到 401，由调用方把作业收口成 failed —— 不静默。
 type StatusReporter struct {
-	AssetURL   string
+	AssetURL string
+	// Token 只从环境变量注入，**不走 argv**（进程列表会暴露参数）。
+	Token      string
 	HTTPClient *http.Client
 }
 
@@ -56,6 +62,9 @@ func (r *StatusReporter) Report(ctx context.Context, job Job, state, artifactHas
 		return fmt.Errorf("compiler: build report request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token := strings.TrimSpace(r.Token); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	client := r.HTTPClient
 	if client == nil {

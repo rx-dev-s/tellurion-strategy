@@ -39,6 +39,17 @@ func (f *repeatableFlag) Set(v string) error {
 	return nil
 }
 
+// assetTokenEnv 是资产服务 service token 的注入点（只走环境变量，不进 argv）。
+const assetTokenEnv = "STRATEGY_COMPILER_ASSET_TOKEN"
+
+// presentLabel 只回答「有没有」——日志里不出现 token 的任何片段。
+func presentLabel(token string) string {
+	if strings.TrimSpace(token) == "" {
+		return "absent"
+	}
+	return "present"
+}
+
 // report 是批次的终端结果。作业级失败不影响其他作业，整批退出码由 Failed 决定。
 type report struct {
 	Succeeded int                  `json:"succeeded"`
@@ -127,6 +138,12 @@ func run(args []string) error {
 		return err
 	}
 
+	// 资产服务全鉴权部署下 `/internal/*` 只认 role=service：token 只从环境
+	// 变量读，**不做 flag**（argv 会出现在进程列表里）。空 token 不拒绝启动：
+	// 无 secret 部署照旧，全鉴权部署会在回写时 401 并把作业收口成 failed。
+	token := strings.TrimSpace(os.Getenv(assetTokenEnv))
+	fmt.Fprintf(os.Stderr, "compiler: asset token %s\n", presentLabel(token))
+
 	queue, err := compilerjob.NewQueue(compilerjob.Config{
 		AssetURL:         *assetURL,
 		Runner:           runner,
@@ -134,7 +151,7 @@ func run(args []string) error {
 		BuiltBy:          "cmd/compiler " + runner.ToolchainID(),
 		// 资产服务签发的 job_id 非空时，running / 终态经内部端点回写；
 		// 空 job_id 的旧用法不上报（见 StatusReporter.Report）。
-		Reporter: &compilerjob.StatusReporter{AssetURL: *assetURL},
+		Reporter: &compilerjob.StatusReporter{AssetURL: *assetURL, Token: token},
 	}, compilerjob.QueueOptions{
 		Workers:     *workers,
 		MaxAttempts: *maxAttempts,

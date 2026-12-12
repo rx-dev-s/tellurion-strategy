@@ -85,6 +85,42 @@ func TestStatusReporter_Non2xxIsError(t *testing.T) {
 	}
 }
 
+// 全鉴权部署下 `/internal/*` 只认 role=service：带 token 时必须上 Bearer 头。
+func TestStatusReporter_SendsServiceToken(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	reporter := &StatusReporter{AssetURL: srv.URL, Token: "svc-token"}
+	job := Job{JobID: "job_1", StrategyID: "st_1"}
+	if err := reporter.Report(context.Background(), job, StateRunning, "", "", ""); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if gotAuth != "Bearer svc-token" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer svc-token")
+	}
+}
+
+// 空 token 不发头：无 secret 部署的行为逐字节不变。
+func TestStatusReporter_NoTokenNoHeader(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	reporter := &StatusReporter{AssetURL: srv.URL}
+	job := Job{JobID: "job_1", StrategyID: "st_1"}
+	if err := reporter.Report(context.Background(), job, StateRunning, "", "", ""); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("Authorization = %q, want empty when no token is configured", gotAuth)
+	}
+}
+
 func TestErrorCodeFor(t *testing.T) {
 	tests := []struct {
 		name string
