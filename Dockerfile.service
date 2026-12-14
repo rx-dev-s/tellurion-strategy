@@ -5,7 +5,7 @@
 # `cmd/compiler` 一起打进来。原因：`compilerclient` 是 exec 子进程模型，编译器与
 # toolchain 必须和 assetservice 同容器；而 tinygo 的 Linux 二进制是 glibc 版，
 # 塞不进 alpine。镜像约 +1.5 GB，只给需要 build 端点的部署用。
-FROM golang:1.26.11-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 
 WORKDIR /src
 RUN apk add --no-cache git
