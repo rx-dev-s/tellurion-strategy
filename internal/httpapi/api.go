@@ -21,6 +21,7 @@ import (
 	contractlifecycle "github.com/ruoxizhnya/tellurion-contracts/lifecycle"
 	"github.com/ruoxizhnya/tellurion-contracts/research"
 	contractsstrategy "github.com/ruoxizhnya/tellurion-contracts/strategy"
+	kitotel "github.com/ruoxizhnya/tellurion-kit/otel"
 
 	"tellurion-strategy/internal/asset"
 	"tellurion-strategy/internal/lifecycle"
@@ -178,7 +179,10 @@ func (a *API) register() {
 }
 
 // Handler 返回可挂到任意 http.Server 的路由。
-func (a *API) Handler() http.Handler { return a.mux }
+// Handler 返回 HTTP handler。
+//
+// ADR-054 D5：追踪包在最外层 —— 被鉴权 401/503 拒掉的请求也要有 span。
+func (a *API) Handler() http.Handler { return kitotel.Handler("strategy-service")(a.mux) }
 
 // ─── 探针 ──────────────────────────────────────────────────────
 

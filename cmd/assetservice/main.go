@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 	kithttp "github.com/ruoxizhnya/tellurion-kit/auth/httpadapter"
+	kitotel "github.com/ruoxizhnya/tellurion-kit/otel"
 
 	"tellurion-strategy/internal/asset"
 	"tellurion-strategy/internal/compilerclient"
@@ -88,6 +89,14 @@ func run() error {
 	exposure := flag.String("insecure-exposure", os.Getenv("AUTH_INSECURE_EXPOSURE"),
 		"explicit exposure declaration that opens protected (write) endpoints without a secret on any bind (only loopback-published is accepted)")
 	flag.Parse()
+
+	// ADR-054 D5：追踪初始化。没有 OTEL_EXPORTER_OTLP_ENDPOINT 时是 no-op
+	// （不导出但装 propagator，traceparent 在这一跳不断）；失败只降级为无追踪。
+	shutdownTracing, traceErr := kitotel.Init(context.Background(), kitotel.ConfigFromEnv("strategy-service"))
+	if traceErr != nil {
+		fmt.Fprintf(os.Stderr, "assetservice: tracing disabled (init failed): %v\n", traceErr)
+	}
+	defer func() { _ = shutdownTracing(context.Background()) }()
 
 	startup := kithttp.DecideStartup(*jwtSecret, true, bindHost(*addr), *exposure)
 	if startup.Refuse {
