@@ -101,6 +101,7 @@ completed-2026-11-13: `STRATEGY-CI-GATES` ✅（提交见 `git log --grep STRATE
   - 仍未成立：V1 五要素**验收证据**（`E-V44-1/2/3`）未产出 ⇒ V1 未冻结，V2/V3 不得启动（设计 §2.2 W3 备注；core 侧五要素**门禁**已由 `TestV1Gate` 落地，但它只拦不生成证据）；`I-V43.P4` 未做。
   - 因此本单**保持 ⏸**，剩余工作是「P4 阶段单调」与「等 V1 验收证据 / P2 判定口径」，不是「等参数包存在才开工」。
 - **最近复核（2026-12-01）**：设计原文判读 + 不可判分支落地；`E-V43-1/E-V43-2` 在本仓仍**不可判定**，不得声称通过。
+- **最近复核（2026-12-15 `CORE-V2-GATES-UNWIRED`）**：`EvaluateV2Gate` 维持 **not_evaluated**（接不上，非忘记接）。两条理由：① 本门禁两条可达路径都返回 `undecidable`，接进 `Service.Promote` 会让**每次 V1（builtin/wasm）晋升**都撞「不可判 ⇒ 保持原级」，等于锁死 V1——错误接线；② V2 晋升路径不存在（`V2ParameterPackRef` 无生产者，`I-V42.P1~P3` 未落地），无可门禁对象。反证 `TestV2GateUndecidable`（`undecidable/rejected` 的 `Promote()` 恒 false）。重开条件同 ⑤/状态段：等判定口径 + 参数包身份后，在**真正的 V2 晋升点**接线并补负例。
 
 ## 二、V3.0 M3c 施工单（2026-12-08，已授权）
 
