@@ -248,6 +248,10 @@ type ResolveResult struct {
 	// rejected/deprecated）。它是**版本级闸门**的判据：调用方（core 回测入口）
 	// 必须在 status != promoted 时 fail-closed，不得拿 latest 的指针冒充审批。
 	Status Status `json:"status"`
+	// Stage 是该策略当前的阶段（draft / shadow / production）。它是**策略级**
+	// 准入状态（I-V43.P4 登记面），与 Status 的版本级审批态是两件事：同一策略
+	// 可以有 promoted 的 artifact 但仍在 draft 阶段（阶段只由显式 promote 目标推进）。
+	Stage Stage `json:"stage"`
 }
 
 // isLowerHex64 判断是否是 64 位小写 hex（与 contracts.ParseStrategyRef 同口径）。

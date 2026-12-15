@@ -534,7 +534,7 @@ func (s *Service) ValidateVersion(ctx context.Context, id, versionHash, toolchai
 // 按既有逻辑继续（V1 builtin / wasm 不被锁死）。结论经 `PromoteWithEvidence`
 // 回给调用方，`Promote` 保持既有签名（错误语义不变）。
 func (s *Service) Promote(ctx context.Context, id, versionHash, toolchain string, shadow *ShadowComparison) (Artifact, error) {
-	artifact, _, err := s.PromoteWithEvidence(ctx, id, versionHash, toolchain, shadow)
+	artifact, _, _, err := s.PromoteWithStage(ctx, id, versionHash, toolchain, shadow, "")
 	return artifact, err
 }
 
@@ -543,9 +543,28 @@ func (s *Service) Promote(ctx context.Context, id, versionHash, toolchain string
 // HTTP 层用它对 promote 的响应附上 `evidence{decision, reasons, ...}`：
 // 「判不了」必须显式可见（`not_evaluated`），不允许被读成通过。
 func (s *Service) PromoteWithEvidence(ctx context.Context, id, versionHash, toolchain string, shadow *ShadowComparison) (Artifact, EvidenceGateResult, error) {
+	artifact, evidence, _, err := s.PromoteWithStage(ctx, id, versionHash, toolchain, shadow, "")
+	return artifact, evidence, err
+}
+
+// PromoteWithStage 与 `Promote` 同语义，并可按 `target` 推进策略阶段（I-V43.P4）。
+//
+// 三条纪律：
+//   - **`from` 不由调用方给**：单调性判定在 Store 的读改写事务里，`from` 取存储的
+//     当前阶段（PG 定义行 `FOR UPDATE`）；请求里只有 target。
+//   - **只前进**：target 为空 = 不推进（既有调用方语义不变）；等于当前阶段 =
+//     幂等返回；回退 / 跳级 / 未知阶段一律拒绝（409 / 409 / 400）。
+//   - **证据仍归 core**：这里只判阶段单调，不判影子 / OOS / V1 五要素——那是
+//     core `champion.StageGate` 的事；本仓的回退也没有证据面，所以回退一律拒绝。
+func (s *Service) PromoteWithStage(ctx context.Context, id, versionHash, toolchain string, shadow *ShadowComparison, target Stage) (Artifact, EvidenceGateResult, Stage, error) {
 	def, err := s.store.GetDefinition(ctx, id)
 	if err != nil {
-		return Artifact{}, EvidenceGateResult{}, err
+		return Artifact{}, EvidenceGateResult{}, "", err
+	}
+	// 词表先判（纯规则、无 IO）：拼错的阶段名应在任何证据判定之前 400。
+	if target != "" && !target.Valid() {
+		return Artifact{}, EvidenceGateResult{}, "", fmt.Errorf(
+			"%w: 阶段 %q 不在阶段表内（合法值：%s）", ErrInvalidStage, target, stageVocabulary())
 	}
 	// builtin 走**版本级激活**（ADR-0006，2026-11-12 裁决 supersedes 2026-11-10
 	// 的「无 artifact 一律不 promote」）：builtin 的实现编译在二进制里，运行时按
@@ -555,63 +574,70 @@ func (s *Service) PromoteWithEvidence(ctx context.Context, id, versionHash, tool
 	if def.Carrier == CarrierBuiltin {
 		version, err := s.store.GetVersion(ctx, id, versionHash)
 		if err != nil {
-			return Artifact{}, EvidenceGateResult{}, err
+			return Artifact{}, EvidenceGateResult{}, "", err
 		}
 		if err := validateBuiltinActivation(def, version); err != nil {
-			return Artifact{}, EvidenceGateResult{}, err
+			return Artifact{}, EvidenceGateResult{}, "", err
 		}
 		// builtin 的 artifact_hash 恒为空（实现编译在二进制里），证据门禁按
 		// (version, "") 对账；builtin 不可能有冻结节（契约要求 artifact_hash
 		// 是 64 hex），因此这里恒为 not_evaluated，V1 builtin 不被锁死。
 		evidence, err := s.checkPromotionEvidence(ctx, id, versionHash, "")
 		if err != nil {
-			return Artifact{}, evidence, err
+			return Artifact{}, evidence, "", err
 		}
 		if err := guardBaselineReplacement(def, versionHash, "", shadow); err != nil {
-			return Artifact{}, evidence, err
+			return Artifact{}, evidence, "", err
 		}
-		if err := s.store.SetActive(ctx, id, versionHash, ""); err != nil {
-			return Artifact{}, evidence, err
+		stage, err := s.store.SetActiveOnStage(ctx, id, versionHash, "", target)
+		if err != nil {
+			return Artifact{}, evidence, "", err
 		}
 		if s.cache != nil {
 			s.cache.InvalidateLatest(id)
 		}
-		return builtinArtifact(def, version, StatusPromoted), evidence, nil
+		return builtinArtifact(def, version, StatusPromoted), evidence, stage, nil
 	}
 	// 其余无 artifact 载体（dsl / external）**仍不开放**版本级 promote：本仓
 	// 没有它们的运行时实现，回一个空 artifact_hash 才会真的变成假绿灯；AI 产物
 	// 按 QT-32 ② 一律经 QT-41b 编译成 wasm 后走本端点，因此这里 fail-closed
 	// 且点名载体。
 	if !def.Carrier.NeedsArtifact() {
-		return Artifact{}, EvidenceGateResult{}, fmt.Errorf("%w: carrier %s produces no artifact; promote is defined for wasm|so and builtin",
+		return Artifact{}, EvidenceGateResult{}, "", fmt.Errorf("%w: carrier %s produces no artifact; promote is defined for wasm|so and builtin",
 			ErrUnsupportedCarrier, def.Carrier)
 	}
 	a, err := s.pickArtifact(ctx, id, versionHash, toolchain)
 	if err != nil {
-		return Artifact{}, EvidenceGateResult{}, err
+		return Artifact{}, EvidenceGateResult{}, "", err
 	}
-	if a.Status != StatusValidated {
-		return Artifact{}, EvidenceGateResult{}, fmt.Errorf("%w: artifact %s is %s, want validated", ErrInvalidTransition, a.ArtifactHash, a.Status)
+	// target 非空且本次就是当前生效字节时允许只推进阶段（同一 artifact 已
+	// promoted）：阶段是策略聚合状态，不该逼调用方为每次晋级重造一份字节。
+	// 「是否真的是当前生效字节」由 Store 在行锁内复核——这里用刚才读到的
+	// artifact 状态做前置闸只是快失败，不能当成幂等依据（并发下会读到旧指针）。
+	alreadyPromoted := target != "" && a.Status == StatusPromoted
+	if a.Status != StatusValidated && !alreadyPromoted {
+		return Artifact{}, EvidenceGateResult{}, "", fmt.Errorf("%w: artifact %s is %s, want validated", ErrInvalidTransition, a.ArtifactHash, a.Status)
 	}
 	// 证据门禁在状态机之后、影子门禁之前：先确认「这份字节有资格被晋升」，
 	// 再确认「替换线上基线有对照」。
 	evidence, err := s.checkPromotionEvidence(ctx, id, versionHash, a.ArtifactHash)
 	if err != nil {
-		return Artifact{}, evidence, err
+		return Artifact{}, evidence, "", err
 	}
 	if err := guardBaselineReplacement(def, versionHash, a.ArtifactHash, shadow); err != nil {
-		return Artifact{}, evidence, err
+		return Artifact{}, evidence, "", err
 	}
-	if err := s.store.Promote(ctx, id, versionHash, a.ArtifactHash, "promoted"); err != nil {
-		return Artifact{}, evidence, err
+	stage, err := s.store.PromoteOnStage(ctx, id, versionHash, a.ArtifactHash, "promoted", target)
+	if err != nil {
+		return Artifact{}, evidence, "", err
 	}
 	// F 裁决：promote 的响应已带新 hash；本进程必须在同一刻失效 latest，
-	// 否则 300s 内 resolve?ref=latest 还指着旧字节。
+	// 否则 300s 内 resolve?ref=latest 还指着旧字节（阶段也在详情里，同一条失效）。
 	if s.cache != nil {
 		s.cache.InvalidateLatest(id)
 	}
 	artifact, err := s.store.GetArtifact(ctx, id, a.ArtifactHash)
-	return artifact, evidence, err
+	return artifact, evidence, stage, err
 }
 
 // checkPromotionEvidence 读活跃冻结节并判定证据（P1D）。
@@ -666,11 +692,18 @@ type VersionView struct {
 	Toolchain    string    `json:"toolchain,omitempty"`
 	SizeBytes    int64     `json:"size_bytes"`
 	CreatedAt    time.Time `json:"created_at"`
+	// Stage 是策略级阶段（与行内 artifact 的审批态 Status 不同）：列表里逐行
+	// 回同一个当前阶段，调用方不必再发一次详情请求才知道「这条策略在哪一级」。
+	Stage Stage `json:"stage"`
 }
 
 // ListVersions 是 W7：无版本返回空切片（不是 null）。
 func (s *Service) ListVersions(ctx context.Context, id string) ([]VersionView, error) {
 	versions, err := s.store.ListVersions(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	stage, err := s.store.Stage(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -685,6 +718,7 @@ func (s *Service) ListVersions(ctx context.Context, id string) ([]VersionView, e
 				VersionHash: v.VersionHash,
 				Status:      "source",
 				CreatedAt:   v.CreatedAt,
+				Stage:       stage,
 			})
 			continue
 		}
@@ -696,6 +730,7 @@ func (s *Service) ListVersions(ctx context.Context, id string) ([]VersionView, e
 				Toolchain:    a.Toolchain,
 				SizeBytes:    a.SizeBytes,
 				CreatedAt:    a.CreatedAt,
+				Stage:        stage,
 			})
 		}
 	}
@@ -723,6 +758,12 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 	if err != nil {
 		return ResolveResult{}, err
 	}
+	// 阶段是资产聚合的当前态：详情读面必须回它（否则调用方只能靠 promote
+	// 响应猜「现在在哪一级」）。latest 结果会进缓存，promote 成功时统一失效。
+	stage, err := s.store.Stage(ctx, id)
+	if err != nil {
+		return ResolveResult{}, err
+	}
 	if parsed.IsLatest() {
 		if def.ActiveVersionHash == "" {
 			return ResolveResult{}, fmt.Errorf("%w: %s", ErrNoActiveVersion, id)
@@ -735,7 +776,7 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 			if err != nil {
 				return ResolveResult{}, err
 			}
-			result := builtinResolveResult(def, version)
+			result := builtinResolveResult(def, version, stage)
 			if s.cache != nil {
 				s.cache.PutLatest(id, result)
 			}
@@ -748,7 +789,7 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 		if err != nil {
 			return ResolveResult{}, err
 		}
-		result := buildResolveResult(def, a)
+		result := buildResolveResult(def, a, stage)
 		if s.cache != nil {
 			s.cache.PutLatest(id, result)
 		}
@@ -759,7 +800,7 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 		if a.Status == StatusRejected {
 			return ResolveResult{}, fmt.Errorf("%w: artifact %s is rejected", ErrInvalidArtifact, a.ArtifactHash)
 		}
-		return buildResolveResult(def, a), nil
+		return buildResolveResult(def, a, stage), nil
 	} else if !errors.Is(err, ErrArtifactNotFound) {
 		return ResolveResult{}, err
 	}
@@ -774,7 +815,7 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 		if def.ActiveVersionHash != version.VersionHash {
 			return ResolveResult{}, fmt.Errorf("%w: version %s is not the active builtin version", ErrNoActiveVersion, parsed.Hash)
 		}
-		return builtinResolveResult(def, version), nil
+		return builtinResolveResult(def, version, stage), nil
 	}
 
 	if _, err := s.store.GetVersion(ctx, id, parsed.Hash); err != nil {
@@ -786,7 +827,7 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 	}
 	for _, a := range artifacts {
 		if a.Status == StatusPromoted {
-			return buildResolveResult(def, a), nil
+			return buildResolveResult(def, a, stage), nil
 		}
 	}
 	return ResolveResult{}, fmt.Errorf("%w: version %s has no promoted artifact", ErrNoActiveVersion, parsed.Hash)
@@ -897,7 +938,7 @@ func (s *Service) pickArtifact(ctx context.Context, id, versionHash, toolchain s
 		ErrArtifactNotFound, versionHash, toolchain)
 }
 
-func buildResolveResult(def Definition, a Artifact) ResolveResult {
+func buildResolveResult(def Definition, a Artifact, stage Stage) ResolveResult {
 	return ResolveResult{
 		StrategyID:   def.ID,
 		VersionHash:  a.VersionHash,
@@ -912,12 +953,13 @@ func buildResolveResult(def Definition, a Artifact) ResolveResult {
 		Imports:      append([]string(nil), a.Imports...),
 		Toolchain:    a.Toolchain,
 		Status:       a.Status,
+		Stage:        stage,
 	}
 }
 
 // builtinResolveResult 是 builtin 的解析结果：无 artifact，运行时按 entry 名
 // 解析内置实现（ADR-0006）。Status 取 promoted——生效指针就是审批结论本身。
-func builtinResolveResult(def Definition, v Version) ResolveResult {
+func builtinResolveResult(def Definition, v Version, stage Stage) ResolveResult {
 	return ResolveResult{
 		StrategyID:   def.ID,
 		VersionHash:  v.VersionHash,
@@ -928,6 +970,7 @@ func builtinResolveResult(def Definition, v Version) ResolveResult {
 		Capability:   def.Capability.Clone(),
 		Entry:        def.Entry,
 		Status:       StatusPromoted,
+		Stage:        stage,
 	}
 }
 

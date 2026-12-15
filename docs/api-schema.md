@@ -51,15 +51,16 @@ verified-by: 2026-12-08 V3 M3c T12——新增退役生命周期账两条端点�
 | POST | `/api/strategies/{id}/build` | 触发编译（异步 job）→ artifact + `artifact_hash` → 202 `{"job_id": ...}` |
 | POST | `/api/strategies/drafts/build` | 不落定义的同步编译（C3）：源码 + 载体元数据 → 200 `{artifact_hash, size_bytes, exports, imports, compile_log, toolchain}`；形状错误 400 + `error_code` |
 | POST | `/api/strategies/{id}/versions/{hash}/validate` | 静态校验（imports 白名单 / 体积 / 内存上限）→ 200 artifact 视图 |
-| POST | `/api/strategies/{id}/versions/{hash}/promote` | 标为可用（写 `active_version_hash` / `active_artifact_hash`）→ 200 artifact 视图 + `evidence{decision, reasons, ...}`；**替换线上基线**时必须在 body 携带 `shadow` 对照凭证（I-V25.P6）；**有活跃冻结节**时还读冻结节证据（P1D，见下） |
+| POST | `/api/strategies/{id}/versions/{hash}/promote` | 标为可用（写 `active_version_hash` / `active_artifact_hash`）→ 200 artifact 视图 + `evidence{decision, reasons, ...}` + **`stage`**；**替换线上基线**时必须在 body 携带 `shadow` 对照凭证（I-V25.P6）；**有活跃冻结节**时还读冻结节证据（P1D，见下）；可选 body `stage` 为目标阶段，服务端据此单调推进（I-V43.P4，见下） |
 | POST | `/api/strategies/{id}/versions/{hash}/deprecate` | 下线（不删，历史回测仍可解析）→ 200 artifact 视图 |
-| GET | `/api/strategies/{id}/versions` | 版本列表（status / hash / toolchain）；无版本返回 `[]`（不是 `null`） |
+| GET | `/api/strategies/{id}/versions` | 版本列表（status / hash / toolchain / **`stage`**）；无版本返回 `[]`（不是 `null`） |
 | GET | `/api/strategies/{id}/builds/{job_id}` | 查询 build 作业（`202` 返回的 `job_id`）；跨重启可查，路径 id 必须与作业归属一致 |
 
 > `validate` / `promote` / `deprecate` / `artifact` 接受可选 body `{"toolchain": "..."}`（`artifact` 用同名 query 参数）；
 > 同一版本有多个工具链产物且未指定 toolchain 时返回 `409 ambiguous_artifact`，**不替调用方猜**。
-> `promote` 的 body 额外接受 `shadow`（影子对照凭证，见下方「promote 的影子对照门禁」）；`validate` / `deprecate`
-> 带 `shadow` 会因未知字段回 400 `invalid_request`（不静默忽略）。
+> `promote` 的 body 额外接受 `shadow`（影子对照凭证，见下方「promote 的影子对照门禁」）与 `stage`
+> （目标阶段，见「promote 的阶段登记」）；`validate` / `deprecate` 带这两个字段会因未知字段回 400
+> `invalid_request`（不静默忽略）。
 >
 > **builtin 载体（ADR-0006）**：builtin 是「内置载体指针」，实现编译在二进制里，**不产 artifact 是本质**。
 > 因此 `build` 对它始终 400 `unsupported_carrier`（文案指向 `validate → promote`）；`validate` 校验定义 / 源 /
@@ -138,11 +139,36 @@ body 形状（可选；只在替换时必需）：
 > 「无冻结节是否收紧为拒绝」要等 P1b verdict 真实产出，见 `docs/TASKS.md` 的
 > `STRATEGY-V2-P1D-EVIDENCE-REGISTRATION`。
 
+### promote 的阶段登记（I-V43.P4，2026-12-16）
+
+> 阶段（`draft → shadow → production`）是**策略资产聚合**的状态，落在
+> `strategy.strategy_definitions.stage`（词表与顺序的唯一真相是 `internal/asset/stage_gate.go`，
+> 镜像 core `internal/champion/stage_gate.go` 的 `stageLadder`）。本仓只做**登记面**：
+> 判阶段单调，**不判证据**（影子 / OOS / V1 五要素归 core `champion.StageGate`）。
+
+- **请求**：promote body 可带 `{"stage": "draft|shadow|production"}`。**只给 target，不给 from**——
+  from 由服务端在同一个读改写事务里从存储的当前阶段推导（PG 定义行 `SELECT ... FOR UPDATE`；
+  Memory 是一把锁），调用方自报 from 等于自报一次跳级豁免。
+- **省略 `stage`**：不推进阶段（既有调用方语义一字不变；promote 仍只写 artifact 状态与生效指针）。
+- **`from` 规则**（全部在事务内判定，拒绝时**整个事务回滚**，不留半截写入）：
+
+| 情形 | 返回 |
+|---|---|
+| `stage` 不在词表内 | 400 `invalid_stage` |
+| `stage` 等于当前阶段 | 200 幂等（不写阶段；重复 promote 同一已生效字节也不重复落 artifact 日志） |
+| `stage` 是阶梯上的下一级 | 200，响应 `stage` 为迁移后阶段 |
+| `stage` 跨多级（如 draft → production） | 409 `skip_level`（detail 点名被跳过的阶段） |
+| `stage` 低于当前阶段（回退） | 409 `demotion_rejected`——本仓没有回退证据面，按 V3 边界**阶段只能单调前进** |
+
+> 同一已生效字节可以只推进阶段（不必重造 artifact）：`stage` 非空且目标就是当前
+> `(version_hash, artifact_hash)` 时，只写阶段，不重复写 artifact 状态与日志。
+> 阶段会进 resolve 详情缓存，promote 成功时统一失效 latest。
+
 ### 读侧（引擎用前两个；promotions 供回测入口的 AI 闸门）
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/strategies/{id}/resolve?ref={hash\|latest}` | 解析 `strategy_ref` → 元数据（含 `artifact_hash` / `entry` / `scope` / `capability` / `imports` / **`status`**） |
+| GET | `/api/strategies/{id}/resolve?ref={hash\|latest}` | 解析 `strategy_ref` → 元数据（含 `artifact_hash` / `entry` / `scope` / `capability` / `imports` / **`status`** / **`stage`**） |
 | GET | `/api/strategies/{id}/versions/{hash}/artifact` | 下载字节码（响应头 `X-Artifact-Hash`，支持 `ETag` / `If-None-Match` → 304） |
 | GET | `/api/strategies/{id}/promotions?version_hash=&limit=&offset=` | promote 审计读面（K11 前置）：谁 / 何时 / 结论 / 依据哪条基线身份与哪份 Δ 报告，新的在前 |
 
@@ -153,6 +179,9 @@ body 形状（可选；只在替换时必需）：
 > 消费方（core 回测入口）必须 `status == promoted` 才继续；**不得用 definition 的 latest 指针或
 > `strategies.is_active` 冒充审批**。promotions 审计与 resolve 是两个读面：resolve 回状态，
 > `/promotions` 回审批留痕（缺留痕同样是拒绝条件，见 core `QT-32` K11）。
+> `stage` 是**策略级**阶段（`draft` / `shadow` / `production`，I-V43.P4），与 `status` 的版本级
+> 审批态是两件事：同一策略可以有 `promoted` 的 artifact 但仍在 `draft` 阶段（阶段只由显式
+> `stage` 目标推进）；`/versions` 的每一行也回同一个当前阶段。
 >
 > **builtin 的 resolve（ADR-0006）**：生效指针只有 `active_version_hash`，因此 `artifact_hash` 为 `""`、
 > `carrier` 为 `builtin`、`status` 为 `promoted`，并回 `entry` 供运行时解析二进制内实现；`size_bytes` /
@@ -391,6 +420,9 @@ body 形状（可选；只在替换时必需）：
 | `ErrInvalidScope` | 400 | `invalid_scope` |
 | `ErrSourceMissing` | 400 | `source_required` |
 | `ErrUnsupportedToolchain` | 400 | `unsupported_toolchain` |
+| `ErrInvalidStage` | 400 | `invalid_stage`（I-V43.P4 阶段登记：阶段名不在阶梯内） |
+| `ErrStageSkipLevel` | 409 | `skip_level`（阶段跳级；detail 点名被跳过的阶段） |
+| `ErrStageDemotion` | 409 | `demotion_rejected`（阶段回退；本仓只允许单调前进） |
 | `ErrInvalidParameter` / `ErrInvalidDefinition` | 400 | `invalid_request` |
 | `ErrArtifactFetchFailed` | 500 | `internal`（真正的取字节故障，不吐内部原文） |
 

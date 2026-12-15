@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-12-08
-verified-by: V3 M4 T2——新增四张 append-only 模型账表（`strategy.model_artifacts` / `model_calibrations` / `model_fallback_policies` / `model_serving_configs`）+ 三条索引；模型生命周期**不建第二套状态机**（复用 `strategy.lifecycle_transitions`，制品身份只进迁移行的 `evidence_refs` 坐标）。此前：2026-12-08 V3 M3c T12——新增 `strategy.lifecycle_transitions`（退役生命周期迁移账，append-only、`transition_id` 主键、`(definition_hash, decided_at DESC)` 索引；当前态由最新行派生不物化）；一条数组末尾的可重入新建语句 + 一条索引，已落地语句一字未改。此前：2026-12-07 V3 M2 T4 两张账表
+last-verified: 2026-12-16
+verified-by: STRATEGY-V2-W5-V43-STAGE-GATE——`strategy.strategy_definitions` 追加 `stage TEXT NOT NULL DEFAULT 'draft'`（I-V43.P4 阶段登记面；词表真相在 `internal/asset/stage_gate.go`，DDL 不复制 CHECK）；一条数组末尾的可重入 ALTER，已落地语句一字未改。此前：2026-12-08 V3 M4 T2——新增四张 append-only 模型账表（`strategy.model_artifacts` / `model_calibrations` / `model_fallback_policies` / `model_serving_configs`）+ 三条索引；模型生命周期**不建第二套状态机**（复用 `strategy.lifecycle_transitions`，制品身份只进迁移行的 `evidence_refs` 坐标）。此前：2026-12-08 V3 M3c T12——新增 `strategy.lifecycle_transitions`（退役生命周期迁移账，append-only、`transition_id` 主键、`(definition_hash, decided_at DESC)` 索引；当前态由最新行派生不物化）；一条数组末尾的可重入新建语句 + 一条索引，已落地语句一字未改。此前：2026-12-07 V3 M2 T4 两张账表
 ---
 
 # DB Schema — tellurion-strategy
@@ -17,7 +17,7 @@ verified-by: V3 M4 T2——新增四张 append-only 模型账表（`strategy.mod
 
 | 表 | 内容 | 现状 |
 |---|---|---|
-| `strategy.strategy_definitions` | 定义（原 `strategies` 升级）：`carrier` / `abi_version` / `scope` / `capability` / `entry` / `active_version_hash` / **`active_artifact_hash`** / **`baseline_established`** | 改造（7 新列，见 §5 裁决）；`baseline_established` 于 2026-12-01 追加（I-V25.P6） |
+| `strategy.strategy_definitions` | 定义（原 `strategies` 升级）：`carrier` / `abi_version` / `scope` / `capability` / `entry` / `active_version_hash` / **`active_artifact_hash`** / **`baseline_established`** / **`stage`** | 改造（7 新列，见 §5 裁决）；`baseline_established` 于 2026-12-01 追加（I-V25.P6）；`stage` 于 2026-12-16 追加（I-V43.P4，默认 `draft`） |
 | `strategy.strategy_versions` | 源码版本：`version_hash`（内容寻址）/ `source` / `carrier` / `abi_version` / `scope` / `entry` | 新建 |
 | `strategy.strategy_artifacts` | artifact 元数据：`version_hash` + `artifact_hash` / `size_bytes` / `memory_limit_bytes` / `imports` / `toolchain` / `status` / `storage` / `compile_log` / `built_by` | 新建（主键 `(strategy_id, artifact_hash)`，见 §5 裁决） |
 | `strategy.strategy_artifact_blobs` | 字节码本体（本地栈 BYTEA，8 MiB 上限；`storage='url'` 未实现） | 新建 |
@@ -53,6 +53,14 @@ verified-by: V3 M4 T2——新增四张 append-only 模型账表（`strategy.mod
   `promote` / 出厂种子置 active 即 true，`deprecate` 清 active **不回滚**。影子门禁用它区分「首次建立基线
   （免比较）」与「历史基线断档（必须显式拒绝）」。迁移前已被清空 active 的旧行无法回溯（列默认 false），
   由调用方显式带对照凭证 promote 一次即可转入新口径。
+- `strategy_definitions.stage TEXT NOT NULL DEFAULT 'draft'`（I-V43.P4，2026-12-16）：策略制品的阶段，
+  取值 `draft` / `shadow` / `production`。**词表与顺序的唯一真相是 `internal/asset/stage_gate.go`**
+  （core `internal/champion/stage_gate.go` 的 `stageLadder` 镜像，`TestStageLadderFrozen` /
+  `TestStageLadderMirrorsCore` 钉住），DDL **不复制 CHECK**——阶梯加一级不该要改两条迁移。
+  默认值就是阶梯最低级，迁移前的老行读回 `draft`。写者只有 `internal/asset` 的 promote 路径：
+  `PromoteOnStage` / `SetActiveOnStage` 在同一事务（PG 定义行 `SELECT ... FOR UPDATE`）里推导
+  `from` 并校验**单调前进**（回退 / 跳级拒绝，同阶段幂等）。阶段是策略聚合状态，**不在
+  `asset.Definition` 上**（V3 M1 钉住该类型字段集，读面走 `Store.Stage`）。
 - `strategy_definition_aggregates`（V3 M2 T4，2026-12-07）：`PRIMARY KEY (definition_hash)`（append-only，
   同 hash 不写第二字节；同 hash 不同载荷 = 存储损坏，读面复算 503 `definition_recompute_mismatch`）。
   `protocol_ref` / `universe_ref` / `label_ref` 三元组以 JSON 文本存 TEXT 列；`risk_policy_ref` NULL = 未绑定；

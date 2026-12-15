@@ -95,6 +95,13 @@ var (
 	// 不拒绝 V1 常规路径，但也绝不冒充通过。
 	ErrEvidenceMissing  = errors.New("strategy: promotion evidence is missing from the frozen champion")
 	ErrEvidenceMismatch = errors.New("strategy: promotion evidence does not match the promote target")
+
+	// 阶段登记（I-V43.P4 接线，2026-12-16）：阶段只能单调前进。分三个码是给
+	// 运维/调用方可分支的处置：拼错阶段名（400）改请求；跳级（409）补中间级证据；
+	// 回退（409）另立单——本仓没有回退证据面。
+	ErrInvalidStage   = errors.New("strategy: unknown stage")
+	ErrStageSkipLevel = errors.New("strategy: stage transition skips a level")
+	ErrStageDemotion  = errors.New("strategy: stage cannot move backwards")
 )
 
 // 编译 / 资产错误族（QT-41b ④）：自 contracts v0.4.0 起由契约仓定义，

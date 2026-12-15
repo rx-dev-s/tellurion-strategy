@@ -20,10 +20,12 @@ package asset
 //
 // 本文件是**纯规则**：无 IO、不读库、不判证据。证据（影子对照 / OOS / V1 五要素）
 // 归 core `champion.StageGate`；参数包判定（I-V43.P2）归 `v2_gate.go`。
-// **未接线**（2026-12-15）：本仓资产模型没有阶段状态列，`Service.Promote` 也不知道
-// 「当前在哪一级」；硬接会让每次 V1（builtin / wasm）晋升都撞上一次凭空造出来的
-// 阶段，等于自造第二份阶段状态。接线点留给阶段登记面出现生产者之后（见
-// docs/TASKS.md 的 STRATEGY-V2-W5-V43-STAGE-GATE）。
+//
+// **已接线（2026-12-16，STRATEGY-V2-W5-V43-STAGE-GATE）**：阶段状态住
+// `strategy.strategy_definitions.stage`（本仓资产聚合），`Service.Promote` 可选带
+// target stage，读改写事务内用 `EvaluateStageAdvance` 校验单调性。`from` 一律由
+// 服务端从存储的当前阶段推导，**不接受调用方自报**；本仓只做登记面，按 V3 边界
+// 阶段只能单调前进（回退 / 跳级一律拒绝），证据判定仍归 core。
 
 import (
 	"fmt"
@@ -62,6 +64,9 @@ func stageRank(stage Stage) int {
 	}
 	return -1
 }
+
+// Valid 报告阶段名是否在阶梯内（空串不是合法阶段）。
+func (s Stage) Valid() bool { return stageRank(s) >= 0 }
 
 // stageAt 返回阶梯上第 rank 级；越界 ok=false（不返回零值冒充合法阶段）。
 func stageAt(rank int) (Stage, bool) {
@@ -103,6 +108,9 @@ const (
 	StageRejectSameStage = "same_stage"
 	// StageRejectSkipLevel 是跳级（晋级跨多级，或借回退绕过中间阶段）。
 	StageRejectSkipLevel = "skip_level"
+	// StageRejectDemotion 是回退（本仓登记面只允许单调前进；core 的证据化回退
+	// 不在这里——本仓没有回退证据面，放行等于给了一条无据的下行通道）。
+	StageRejectDemotion = "demotion_rejected"
 )
 
 // StageRejection 是一条拒绝理由（机器可判的 code + 人可读的 detail）。
@@ -206,6 +214,58 @@ func EvaluateStageTransition(req StageTransitionRequest) StageTransitionDecision
 func (d *StageTransitionDecision) reject(code, detail string) {
 	d.Allowed = false
 	d.Rejections = append(d.Rejections, StageRejection{Code: code, Detail: detail})
+}
+
+// EvaluateStageAdvance 是**本仓登记面**的阶段策略：在单调性之上再禁回退。
+//
+// 与 core `champion.StageGate` 的差异是刻意的：core 允许携带 `DemotionRecord`
+// 的有据回退，本仓资产聚合没有回退证据面（没有事故单 / 报告坐标的落点），按 V3
+// 边界「阶段只能单调前进」把回退一律拒绝——放行一条无据下行通道比拒绝更糟。
+// 逐级晋级仍走 `EvaluateStageTransition` 的相邻关系，不另写一套顺序。
+func EvaluateStageAdvance(req StageTransitionRequest) StageTransitionDecision {
+	decision := EvaluateStageTransition(req)
+	if decision.Allowed && decision.Direction == StageDirectionDemote {
+		decision.reject(StageRejectDemotion, fmt.Sprintf(
+			"从 %s 回退到 %s：本仓阶段只允许单调前进（回退须另立单并带证据）", req.From, req.To))
+	}
+	return decision
+}
+
+// planStageAdvance 把「当前阶段 + 目标阶段」收成一个写入计划（在事务内调用）。
+//
+// target 为空 = 不推进（既有 promote 调用方不带阶段，语义一字不变）；target 等于
+// 当前阶段 = 幂等（不写阶段）；其余必须逐级前进，回退 / 跳级 / 未知阶段一律报错。
+// from 只由调用方从**存储的当前阶段**传入，请求体里没有 from 可填。
+func planStageAdvance(strategyID string, current, target Stage) (Stage, bool, error) {
+	if target == "" {
+		return current, false, nil
+	}
+	if target == current {
+		return current, false, nil
+	}
+	decision := EvaluateStageAdvance(StageTransitionRequest{StrategyID: strategyID, From: current, To: target})
+	if !decision.Allowed {
+		return "", false, stageAdvanceError(decision)
+	}
+	return decision.To, true, nil
+}
+
+// stageAdvanceError 把拒绝结论收成哨兵错误（HTTP 层按哨兵分 400 / 409）。
+func stageAdvanceError(decision StageTransitionDecision) error {
+	for _, rejection := range decision.Rejections {
+		switch rejection.Code {
+		case StageRejectInvalidStage:
+			return fmt.Errorf("%w: %s", ErrInvalidStage, rejection.Detail)
+		case StageRejectSkipLevel:
+			return fmt.Errorf("%w: %s", ErrStageSkipLevel, rejection.Detail)
+		case StageRejectDemotion:
+			return fmt.Errorf("%w: %s", ErrStageDemotion, rejection.Detail)
+		}
+	}
+	if len(decision.Rejections) > 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidStage, decision.Rejections[0].Detail)
+	}
+	return fmt.Errorf("%w: stage transition was rejected", ErrInvalidStage)
 }
 
 // intermediateStages 返回从 fromRank 跨到 toRank 时被跳过的中间阶段。

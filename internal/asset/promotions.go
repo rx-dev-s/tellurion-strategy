@@ -308,6 +308,15 @@ func (c ShadowComparison) Validate() error {
 //   - **历史断档**（建立过基线，但 active 为空：被 deprecate / 被改状态）：显式
 //     拒绝，绝不静默当成重建（用户裁决 2026-12-01）。
 func guardBaselineReplacement(def Definition, versionHash, artifactHash string, shadow *ShadowComparison) error {
+	// 目标就是当前生效字节：本次没有替换发生（重复 promote / 只推进阶段，
+	// I-V43.P4）。它既不需要对照，也不是「历史断档」——幂等重复不是重建基线。
+	if def.ActiveVersionHash == versionHash && def.ActiveArtifactHash == artifactHash {
+		if shadow != nil {
+			return fmt.Errorf("%w: %s/%s@%s is already the live baseline; a comparison has nothing to compare",
+				ErrShadowBaselineMissing, def.ID, versionHash, artifactHash)
+		}
+		return nil
+	}
 	replacing := def.ActiveVersionHash != "" &&
 		(def.ActiveVersionHash != versionHash || def.ActiveArtifactHash != artifactHash)
 	if !replacing {

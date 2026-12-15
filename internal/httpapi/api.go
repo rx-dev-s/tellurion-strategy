@@ -301,6 +301,10 @@ type toolchainRequest struct {
 type promoteRequest struct {
 	Toolchain string                  `json:"toolchain"`
 	Shadow    *asset.ShadowComparison `json:"shadow,omitempty"`
+	// Stage 是可选的**目标阶段**（draft / shadow / production）。只给 target，
+	// 不给 from：from 由服务端在事务内从存储的当前阶段推导（自报 from 等于自报
+	// 跳级豁免）。省略 = 不推进阶段，既有调用方语义不变。
+	Stage string `json:"stage,omitempty"`
 }
 
 func (a *API) validateVersion(w http.ResponseWriter, r *http.Request) {
@@ -332,7 +336,8 @@ func (a *API) promote(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r, maxJSONBody, &req) {
 		return
 	}
-	artifact, evidence, err := a.svc.PromoteWithEvidence(r.Context(), r.PathValue("id"), r.PathValue("hash"), req.Toolchain, req.Shadow)
+	artifact, evidence, stage, err := a.svc.PromoteWithStage(r.Context(), r.PathValue("id"), r.PathValue("hash"),
+		req.Toolchain, req.Shadow, asset.Stage(strings.TrimSpace(req.Stage)))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -361,8 +366,10 @@ func (a *API) promote(w http.ResponseWriter, r *http.Request) {
 	}
 	// 证据门禁结论随响应回显（P1D）：`not_evaluated` 必须显式可见，不能被
 	// 调用方读成「证据已核」；`passed` 才是证据与冻结节逐项一致的唯一结论。
+	// `stage` 是本次迁移后的策略阶段（未带 stage 的请求回当前阶段）。
 	view := artifactView(artifact)
 	view["evidence"] = evidenceView(evidence)
+	view["stage"] = stage
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -1100,6 +1107,13 @@ func classify(err error) (int, string) {
 		return http.StatusConflict, "evidence_missing"
 	case errors.Is(err, asset.ErrEvidenceMismatch):
 		return http.StatusConflict, "evidence_mismatch"
+	// 阶段登记（I-V43.P4）：拼错阶段名 400；跳级 / 回退 409（monotonicity 冲突）。
+	case errors.Is(err, asset.ErrInvalidStage):
+		return http.StatusBadRequest, "invalid_stage"
+	case errors.Is(err, asset.ErrStageSkipLevel):
+		return http.StatusConflict, "skip_level"
+	case errors.Is(err, asset.ErrStageDemotion):
+		return http.StatusConflict, "demotion_rejected"
 	case errors.Is(err, asset.ErrInvalidParameter), errors.Is(err, asset.ErrInvalidDefinition):
 		return http.StatusBadRequest, codeInvalidRequest
 
