@@ -150,7 +150,7 @@ tellurion-strategy  ──(HTTP 读)──►  core 引擎
 - **本仓增量**：登记通过精验的定义与版本、被冻结的 V1；仅当 V2 触发时管理已审参数包及其版本。
 - **对外契约边界**：形状来自 `contracts/engine`（`StrategyRef` / `ArtifactHash` / `HostABIContracts` / abi 与编译四哨兵，本仓只留同名别名不复制）；本仓自己的 HTTP 面见 `api-schema.md`。v2 目标**不新增执行面**：不接 core 的引擎，不写回测结果，编译腿仍只经 `cmd/compiler` 单向调用 + 内部端点回写。
 - **依赖方向**：上游 `contracts`（现 pin 版本见 §5）+ `pgx`（只在 `internal/asset/pgstore.go`）+ `kit`（只在传输层与进程入口）；被 core 经 HTTP 读。v2 不改变，且不得引入 `replace` 或 `go.work`。
-- **验收判据指向**：4 组 `V-` / 7 个 `I-` 点 / 6 条 `E-`，逐条见 §9.1。其中 `E-V43-1`、`E-V43-2` 在本仓当前记为**不可判定**（缺 `TestStagePromotion` 与上游 V1 五要素证据），不得写成通过，也不写成「暂缓」。
+- **验收判据指向**：4 组 `V-` / 7 个 `I-` 点 / 6 条 `E-`，逐条见 §9.1。其中 `E-V43-1`、`E-V43-2` 在本仓当前仍记为**不可判定**，不得写成通过，也不写成「暂缓」：`E-V43-1` 缺上游 V1 五要素验收证据（E-V44-1/2/3）；`E-V43-2` 的规则级判据已落地（`TestStagePromotion` / `TestStageLadderMirrorsCore`，见 `docs/TASKS.md` 的 2026-12-15 交付），但链路级不可判定——P4 规则**未接线**到任何运行时晋级点（阶段登记面尚无生产者）。
 - **门禁关联**：P1d（冻结一个 V1）、P2b（challenger 参数包对照）。
 - **不变边界**：不做参数优化、不跑回测、不计算信号；资产 ≠ 运行时。
 
