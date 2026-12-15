@@ -85,23 +85,33 @@ completed-2026-11-13: `STRATEGY-CI-GATES` ✅（提交见 `git log --grep STRATE
 - **⑥ 边界**：门禁判定与审计引用在本仓 `internal/asset/promotions.go` + `service.go` + `ddl.go`；Δ 报告、阈值、预注册指标归 analytics；同口径运行 spec 归 core；证据账本归 orchestration；`I-V43` 的分级门禁（V2/V3 不可判）不在本单。
 - **收口（2026-12-01，`175b1cf`）**：`guardBaselineReplacement` 接入 `Promote`（builtin 与 wasm/so 两条路径都在写 active 之前判）；`strategy_definitions.baseline_established` 区分首次建立 / 历史断档（用户裁决：清空 active 后重建一律 `baseline_history_gap`）；`promote` body 增可选 `shadow`，8 个领域码进 api-schema；审计两列 + 读面回显。`TestShadowGate`（12 子例）/`TestShadowGate_PG`（真库）/`TestPromoteShadowGateHTTP` 全 PASS；`%TEMP%` 副本短路门禁 ⇒ 红、还原 ⇒ 绿；全仓覆盖率 78.1%（floor 72%）。证据同上文件。
 
-### STRATEGY-V2-W5-V43-STAGE-GATE · 分级准入的策略制品腿（V2 门禁 / 晋级回退单调性） [P2] ⏸（P2 不可判分支已落地，P4 未做）
+### STRATEGY-V2-W5-V43-STAGE-GATE · 分级准入的策略制品腿（V2 门禁 / 晋级回退单调性） [P2] ⏸（P2 不可判分支 + P4 纯规则已落地；V2 门禁仍未接线）
 
 > 档 5（v2 门禁）· 来源：v2 实现设计 §1 `I-V43.P2/P4` + §2.2 W5 ⑥/⑨ + §3 `E-V43-1/E-V43-2` · 依赖：`I-V42.P1~P3`（路由/参数包判定口径）
 
 - **① 目标**：策略制品侧的分级准入——V2 参数包门禁在缺少被门禁对象时**判不可判、保持原级**，晋级/回退按阶段单调（不跳级、不借回退绕过）。
 - **② 上下文（实测，2026-12-01）**：本仓无参数包本体（`STRATEGY-V2-P1D-FROZEN-V1-IDENTITY` 明写「不做参数包」，ADR-045 D8 也不进因子账本）；core 侧前置**已齐**：`internal/champion/stage_gate.go`（`dec0f0f` + 本轮五要素补记）、`pkg/router/enable.go`（`c5295c0`）；orch 证据账本已具备（`I-V43.P5` 复用）。**原台账把「V2 参数包存在」当成施工前置，与设计相反** —— 设计 `I-V43.P2` 的原话是「无参数包⇒不可判，保持原级」，即门禁**本就该在没有参数包时建成并只走不可判分支**。
-- **③ 要求**：① `internal/asset/v2_gate.go` 三态（`passed` / `rejected` / `undecidable`），参数包缺失或无身份 hash ⇒ `undecidable` 并点名 `v2_parameter_pack`；身份在场但判定口径（质量/可解释/校准，`I-V42.P1~P3`）未落地 ⇒ 仍 `undecidable` 并点名 `v2_gate_criteria`；`Promote()` 只认 `passed`。**已完成**。② `promotions.go` 增阶段单调：跳级与回退绕过拒绝（`I-V43.P4`）。**未做**。③ 证据引用沿用既有 `baseline_identity_hash`/`shadow_report_ref` 形态扩展，不另立第三本账（ADR-045 D8）。
+- **③ 要求**：① `internal/asset/v2_gate.go` 三态（`passed` / `rejected` / `undecidable`），参数包缺失或无身份 hash ⇒ `undecidable` 并点名 `v2_parameter_pack`；身份在场但判定口径（质量/可解释/校准，`I-V42.P1~P3`）未落地 ⇒ 仍 `undecidable` 并点名 `v2_gate_criteria`；`Promote()` 只认 `passed`。**已完成**。② `promotions.go` 增阶段单调：跳级与回退绕过拒绝（`I-V43.P4`）。**已完成（纯规则）**：规则住 `internal/asset/stage_gate.go`（与 `promotions.go` 同包、同一条晋级路径），阶段词表 / 顺序镜像 core `tellurion:internal/champion/stage_gate.go` 的 `stageLadder`，逐项由 `TestStageLadderMirrorsCore` 与 core 源文件比对（core 只读）；**未接线**到 `Service.Promote` / HTTP（理由见下方 2026-12-15 交付第 2 条）。③ 证据引用沿用既有 `baseline_identity_hash`/`shadow_report_ref` 形态扩展，不另立第三本账（ADR-045 D8）。
 - **④ 约束与非目标**：不在本仓造参数包；不做 V3 训练链路（`I-V43.P3` 挂起）；不改 core 冻结节（归 `I-V44.P6`/`I-V43.P6`）；V2 参数包的判定口径不在这里发明（归 `I-V42.P1~P3`），口径未落地前不返回 `passed`。
-- **⑤ 验收**：`go test ./internal/asset -run TestV2GateUndecidable -count=1` PASS —— 它只证明**不可判分支**（参数包缺席、无身份 hash、身份在场但口径未落地三条都 `undecidable` 且 `Promote()==false`），**不证明判定分支**；`TestStagePromotion`（P4）未建。**E-V43-1 / E-V43-2 在本仓当前是「不可判定」**：E-V43-1 需要 P2 的判定分支可用 + core V1 五要素**验收证据**（E-V44-1/2/3）产出 + P3 解挂；E-V43-2 需要 P4。按验收矩阵通则，**不可判定期间不得记为通过，也不得写成「暂缓」**——要写成「不可判定（缺 X、Y）」，缺什么点名什么。
+- **⑤ 验收**：`go test ./internal/asset -run TestV2GateUndecidable -count=1` PASS —— 它只证明**不可判分支**（参数包缺席、无身份 hash、身份在场但口径未落地三条都 `undecidable` 且 `Promote()==false`），**不证明判定分支**（判定分支仍未落地，见 `TestV2GateUndecidable` 注释）。P4（`I-V43.P4`）：`go test ./internal/asset -run 'TestStagePromotion|TestStageLadderFrozen' -count=1` PASS —— 跳级 / 借回退绕过 / 同阶段 / 未知阶段 / 缺身份五条负例被拒且点名被跳过的阶段，逐级晋级与逐级回退放行；`TELLURION_CORE_REPO=<core 仓> go test ./internal/asset -run TestStageLadderMirrorsCore -count=1` PASS —— 镜像与 core `stageLadder` 逐项一致；core 源不在场时该腿显式 skip（**skip ≠ 通过**，CI 只 checkout 本仓）。**E-V43-1 / E-V43-2 在本仓当前仍记为「不可判定」**：E-V43-1 需要 P2 的判定分支可用 + core V1 五要素**验收证据**（E-V44-1/2/3）产出 + P3 解挂；E-V43-2 的**规则级**判据已落地（`TestStagePromotion`），但**链路级**不可判定——本仓资产模型没有阶段状态（阶段登记面尚无生产者），P4 规则未接到任何运行时晋级点。按验收矩阵通则，**不可判定期间不得记为通过，也不得写成「暂缓」**——要写成「不可判定（缺 X、Y）」，缺什么点名什么。
 - **⑥ 边界**：策略制品侧门禁在本仓；V1 门禁与身份冻结归 core（`I-V43.P1/P6`、`I-V44.P6`）；证据账本归 orchestration（`I-V43.P5`）。
 - **状态与解挂条件（2026-12-01 复核后重写）**：
   - 已成立：core `stage_gate.go` + `pkg/router/enable.go` 落地（原重开条件①）；
   - 已落地但只覆盖不可判分支：本仓 `v2_gate.go`（原重开条件②从「施工前置」改为「**判定分支的验证前置**」——等 `I-V42.P1~P3` 给出判定口径、参数包身份存在后，再补 `TestV2Gate` 判定分支）；
-  - 仍未成立：V1 五要素**验收证据**（`E-V44-1/2/3`）未产出 ⇒ V1 未冻结，V2/V3 不得启动（设计 §2.2 W3 备注；core 侧五要素**门禁**已由 `TestV1Gate` 落地，但它只拦不生成证据）；`I-V43.P4` 未做。
-  - 因此本单**保持 ⏸**，剩余工作是「P4 阶段单调」与「等 V1 验收证据 / P2 判定口径」，不是「等参数包存在才开工」。
+  - 仍未成立：V1 五要素**验收证据**（`E-V44-1/2/3`）未产出 ⇒ V1 未冻结，V2/V3 不得启动（设计 §2.2 W3 备注；core 侧五要素**门禁**已由 `TestV1Gate` 落地，但它只拦不生成证据）；`I-V43.P4` 已落地（纯规则，2026-12-15）。
+  - 因此本单**保持 ⏸**，剩余工作是「P4 规则接上阶段登记面」与「等 V1 验收证据 / P2 判定口径」，不是「等参数包存在才开工」。
 - **最近复核（2026-12-01）**：设计原文判读 + 不可判分支落地；`E-V43-1/E-V43-2` 在本仓仍**不可判定**，不得声称通过。
 - **最近复核（2026-12-15 `CORE-V2-GATES-UNWIRED`）**：`EvaluateV2Gate` 维持 **not_evaluated**（接不上，非忘记接）。两条理由：① 本门禁两条可达路径都返回 `undecidable`，接进 `Service.Promote` 会让**每次 V1（builtin/wasm）晋升**都撞「不可判 ⇒ 保持原级」，等于锁死 V1——错误接线；② V2 晋升路径不存在（`V2ParameterPackRef` 无生产者，`I-V42.P1~P3` 未落地），无可门禁对象。反证 `TestV2GateUndecidable`（`undecidable/rejected` 的 `Promote()` 恒 false）。重开条件同 ⑤/状态段：等判定口径 + 参数包身份后，在**真正的 V2 晋升点**接线并补负例。
+
+**交付（2026-12-15，`I-V43.P4` 纯规则）**
+
+- **改动**：新增 `internal/asset/stage_gate.go`（阶段单调纯规则）与两份用例——`stage_gate_test.go`（`TestStagePromotion` / `TestStageLadderFrozen`）、`stage_ladder_parity_test.go`（`TestStageLadderMirrorsCore`）。无 DDL、无接口、无依赖变更（`go.mod` 未动）。
+- **阶段源**：词表 / 顺序**镜像** core `tellurion:internal/champion/stage_gate.go` 的 `stageLadder`（`draft → shadow → production`）。core 的 module path 是单段 `tellurion`，本仓无法 import（单仓可自证，AGENTS §2），所以「引用」落在**源文件级比对**：`TestStageLadderMirrorsCore` 用 AST 读 core 的 `var stageLadder` 与同文件 const，逐项比名字与顺序；`TELLURION_CORE_REPO` 或邻接 checkout 都不在场时**显式 skip 并在信息里写明 skip ≠ 通过**（CI 不 checkout 其他仓）。本仓侧另有 `TestStageLadderFrozen` 钉死期望序列，防仓内被顺手重排。
+- **规则**：`EvaluateStageTransition(req)` 是纯函数（无 IO、不判证据）。合法 = 相邻级（晋级下一级 / 回退上一级）；跳级、跨级回退（借回退绕过）、同阶段、未知阶段、缺 `strategy_id` 一律拒绝，`Skipped` 与 detail **逐项点名**被跳过的阶段；`invalid_request` / `invalid_stage` / `same_stage` / `skip_level` 四个拒绝码沿用 core 同一套 wire 词。
+- **未接线（刻意）**：`Service.Promote` / HTTP 一行未改。本仓资产模型**没有阶段状态列**，`Promote` 也不知道「当前在哪一级」；硬接就得让调用方自报 `from`（自报即可绕过）或凭空造阶段（= 第二份阶段状态，正是 core 注释里「阶段归 strategy 登记面」要避免的）。同批**不接 V2 门禁**：`V2ParameterPackRef` 无生产者，接进去会锁死 V1 晋升（同上条 2026-12-15 复核）。接线点 = 阶段登记面出现生产者之后的真正晋级点，届时补正例 + 负例。
+- **本地证据**（Go 1.26.12，无 DSN）：`go build ./...` / `go vet ./internal/asset` 通过，`gofmt -l internal/asset` 无输出；`TestStagePromotion`（8 子例）/ `TestStageLadderFrozen` / `TestStageLadderMirrorsCore`（带 `TELLURION_CORE_REPO`）全 PASS。
+- **破坏验证（3 条，全部在隔离副本里做，共享工作树未改动）**：① 镜像重排（shadow / production 互换）⇒ `TestStageLadderFrozen` 红（「顺序即规则，不得重排」）；② 用一份多一级的假 core 源作 `TELLURION_CORE_REPO` ⇒ `TestStageLadderMirrorsCore` 红并列出两侧阶梯（证明该腿不是假绿）；③ 去掉晋级跳级拒绝分支 ⇒ `TestStagePromotion` 的「跳级晋级」与「只有相邻级放行」两子例红。
+- **未做**：不接 V2 门禁（理由同上）、不在本仓存阶段状态、不改 core、不改 contracts、不产 E-V43-2 的链路级证据。
 
 ## 二、V3.0 M3c 施工单（2026-12-08，已授权）
 
