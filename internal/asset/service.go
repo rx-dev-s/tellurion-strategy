@@ -73,6 +73,7 @@ type Service struct {
 	compiler         Compiler
 	cache            *Cache
 	promotionLog     PromotionLog
+	frozenEvidence   FrozenEvidenceReader
 	idGen            func() string
 	now              func() time.Time
 	memoryLimitBytes int64
@@ -111,6 +112,16 @@ func New(opts Options) (*Service, error) {
 		s.compileTimeout = 5 * time.Minute
 	}
 	return s, nil
+}
+
+// WithFrozenEvidence 注入冻结节只读端口（P1D：promote 读冻结节）。
+//
+// 必须在服务开始处理请求之前装配（`cmd/assetservice` 在 Listen 之前调用：
+// registry 需要 asset.Service 做定义复算，所以它晚于 `New` 构造，只能后置注入）。
+// 未装配时 promote 的证据结论一律 `not_evaluated`（V1 常规路径，不锁死）。
+func (s *Service) WithFrozenEvidence(reader FrozenEvidenceReader) *Service {
+	s.frozenEvidence = reader
+	return s
 }
 
 // CreateDefinitionRequest 是 POST /api/strategies 的输入。
@@ -517,10 +528,24 @@ func (s *Service) ValidateVersion(ctx context.Context, id, versionHash, toolchai
 // 影子门禁（I-V25.P6）：`shadow` 是替换线上基线时必须携带的对照凭证。首次建立
 // 基线不比较（`shadow` 必须为 nil）；替换线上基线必须通过
 // `guardBaselineReplacement`；建立过基线但 active 断档一律显式拒绝。
+//
+// P1D 证据门禁：promote 读该策略的活跃冻结节（装配了 `WithFrozenEvidence` 时）。
+// 证据缺失 / 与目标不一致 ⇒ 409 拒绝；没有活跃冻结节 ⇒ `not_evaluated`，
+// 按既有逻辑继续（V1 builtin / wasm 不被锁死）。结论经 `PromoteWithEvidence`
+// 回给调用方，`Promote` 保持既有签名（错误语义不变）。
 func (s *Service) Promote(ctx context.Context, id, versionHash, toolchain string, shadow *ShadowComparison) (Artifact, error) {
+	artifact, _, err := s.PromoteWithEvidence(ctx, id, versionHash, toolchain, shadow)
+	return artifact, err
+}
+
+// PromoteWithEvidence 与 `Promote` 同语义，额外回传证据门禁结论（P1D）。
+//
+// HTTP 层用它对 promote 的响应附上 `evidence{decision, reasons, ...}`：
+// 「判不了」必须显式可见（`not_evaluated`），不允许被读成通过。
+func (s *Service) PromoteWithEvidence(ctx context.Context, id, versionHash, toolchain string, shadow *ShadowComparison) (Artifact, EvidenceGateResult, error) {
 	def, err := s.store.GetDefinition(ctx, id)
 	if err != nil {
-		return Artifact{}, err
+		return Artifact{}, EvidenceGateResult{}, err
 	}
 	// builtin 走**版本级激活**（ADR-0006，2026-11-12 裁决 supersedes 2026-11-10
 	// 的「无 artifact 一律不 promote」）：builtin 的实现编译在二进制里，运行时按
@@ -530,49 +555,86 @@ func (s *Service) Promote(ctx context.Context, id, versionHash, toolchain string
 	if def.Carrier == CarrierBuiltin {
 		version, err := s.store.GetVersion(ctx, id, versionHash)
 		if err != nil {
-			return Artifact{}, err
+			return Artifact{}, EvidenceGateResult{}, err
 		}
 		if err := validateBuiltinActivation(def, version); err != nil {
-			return Artifact{}, err
+			return Artifact{}, EvidenceGateResult{}, err
+		}
+		// builtin 的 artifact_hash 恒为空（实现编译在二进制里），证据门禁按
+		// (version, "") 对账；builtin 不可能有冻结节（契约要求 artifact_hash
+		// 是 64 hex），因此这里恒为 not_evaluated，V1 builtin 不被锁死。
+		evidence, err := s.checkPromotionEvidence(ctx, id, versionHash, "")
+		if err != nil {
+			return Artifact{}, evidence, err
 		}
 		if err := guardBaselineReplacement(def, versionHash, "", shadow); err != nil {
-			return Artifact{}, err
+			return Artifact{}, evidence, err
 		}
 		if err := s.store.SetActive(ctx, id, versionHash, ""); err != nil {
-			return Artifact{}, err
+			return Artifact{}, evidence, err
 		}
 		if s.cache != nil {
 			s.cache.InvalidateLatest(id)
 		}
-		return builtinArtifact(def, version, StatusPromoted), nil
+		return builtinArtifact(def, version, StatusPromoted), evidence, nil
 	}
 	// 其余无 artifact 载体（dsl / external）**仍不开放**版本级 promote：本仓
 	// 没有它们的运行时实现，回一个空 artifact_hash 才会真的变成假绿灯；AI 产物
 	// 按 QT-32 ② 一律经 QT-41b 编译成 wasm 后走本端点，因此这里 fail-closed
 	// 且点名载体。
 	if !def.Carrier.NeedsArtifact() {
-		return Artifact{}, fmt.Errorf("%w: carrier %s produces no artifact; promote is defined for wasm|so and builtin",
+		return Artifact{}, EvidenceGateResult{}, fmt.Errorf("%w: carrier %s produces no artifact; promote is defined for wasm|so and builtin",
 			ErrUnsupportedCarrier, def.Carrier)
 	}
 	a, err := s.pickArtifact(ctx, id, versionHash, toolchain)
 	if err != nil {
-		return Artifact{}, err
+		return Artifact{}, EvidenceGateResult{}, err
 	}
 	if a.Status != StatusValidated {
-		return Artifact{}, fmt.Errorf("%w: artifact %s is %s, want validated", ErrInvalidTransition, a.ArtifactHash, a.Status)
+		return Artifact{}, EvidenceGateResult{}, fmt.Errorf("%w: artifact %s is %s, want validated", ErrInvalidTransition, a.ArtifactHash, a.Status)
+	}
+	// 证据门禁在状态机之后、影子门禁之前：先确认「这份字节有资格被晋升」，
+	// 再确认「替换线上基线有对照」。
+	evidence, err := s.checkPromotionEvidence(ctx, id, versionHash, a.ArtifactHash)
+	if err != nil {
+		return Artifact{}, evidence, err
 	}
 	if err := guardBaselineReplacement(def, versionHash, a.ArtifactHash, shadow); err != nil {
-		return Artifact{}, err
+		return Artifact{}, evidence, err
 	}
 	if err := s.store.Promote(ctx, id, versionHash, a.ArtifactHash, "promoted"); err != nil {
-		return Artifact{}, err
+		return Artifact{}, evidence, err
 	}
 	// F 裁决：promote 的响应已带新 hash；本进程必须在同一刻失效 latest，
 	// 否则 300s 内 resolve?ref=latest 还指着旧字节。
 	if s.cache != nil {
 		s.cache.InvalidateLatest(id)
 	}
-	return s.store.GetArtifact(ctx, id, a.ArtifactHash)
+	artifact, err := s.store.GetArtifact(ctx, id, a.ArtifactHash)
+	return artifact, evidence, err
+}
+
+// checkPromotionEvidence 读活跃冻结节并判定证据（P1D）。
+//
+// 三态之外只有一种错误语义：拒绝（`ErrEvidenceMissing` / `ErrEvidenceMismatch`）。
+// `not_evaluated` 不返回错误——没有活跃冻结节时按既有 V1 逻辑继续，但结论必须
+// 原样回传（不得被上层读成 passed）。读面报错一律 fail-closed（读不到 ≠ 没证据）。
+func (s *Service) checkPromotionEvidence(ctx context.Context, id, versionHash, artifactHash string) (EvidenceGateResult, error) {
+	if s.frozenEvidence == nil {
+		return EvaluatePromotionEvidence(versionHash, artifactHash, nil), nil
+	}
+	node, ok, err := s.frozenEvidence.PromotionEvidence(ctx, id)
+	if err != nil {
+		return EvidenceGateResult{}, err
+	}
+	if !ok {
+		return EvaluatePromotionEvidence(versionHash, artifactHash, nil), nil
+	}
+	result := EvaluatePromotionEvidence(versionHash, artifactHash, &node)
+	if result.Decision == EvidenceRejected {
+		return result, fmt.Errorf("%w: %s", result.Err, result.Reasons[0])
+	}
+	return result, nil
 }
 
 // Deprecate 是 W6：promoted → deprecated；清空 active 指针（历史 hash 仍可解析）。

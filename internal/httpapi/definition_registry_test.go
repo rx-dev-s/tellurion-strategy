@@ -243,6 +243,7 @@ func TestHTTP_RegistryUnavailable(t *testing.T) {
 		{http.MethodGet, "/api/strategy-definitions/st_x/frozen-state"},
 		{http.MethodPost, "/api/strategy-definitions/st_x/freeze"},
 		{http.MethodPost, "/api/strategy-definitions/st_x/unfreeze"},
+		{http.MethodPost, "/internal/strategies/st_x/evidence"},
 	} {
 		wantErrorCode(t, call(t, srv, tc.method, tc.path, map[string]any{}, nil),
 			http.StatusServiceUnavailable, "registry_unavailable")
@@ -259,6 +260,7 @@ func TestHTTP_DefinitionRoutesAuthPosture(t *testing.T) {
 		{http.MethodPost, "/api/strategies/st_x/definitions"},
 		{http.MethodPost, "/api/strategy-definitions/st_x/freeze"},
 		{http.MethodPost, "/api/strategy-definitions/st_x/unfreeze"},
+		{http.MethodPost, "/internal/strategies/st_x/evidence"},
 	} {
 		wantErrorCode(t, call(t, srv, tc.method, tc.path, map[string]any{}, nil),
 			http.StatusServiceUnavailable, "auth_unavailable")

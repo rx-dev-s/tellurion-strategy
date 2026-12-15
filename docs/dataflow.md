@@ -62,8 +62,14 @@ verified-by: V3 M4 T2——新增模型账链路（制品 / 校准 / 回退策�
    `job_id` 作记录主键。上报 running 失败按可重试处理且不占用编译尝试次数。
 4. `POST .../versions/{hash}/validate` → `Verify`：storage 分支 / 空字节 / 8 MiB / size 一致 / sha256 / abi 可解析 / memory 上限 / imports 白名单
    → wasm 再验 import section；so 再验导出符号表（`entry` 必须是已定义 GLOBAL/WEAK 符号）→ `built→validated`
-5. `POST .../versions/{hash}/promote` → **先过影子门禁**（I-V25.P6，`guardBaselineReplacement`）→ 写
+5. `POST .../versions/{hash}/promote` → **先读冻结节证据门禁**（P1D，`internal/asset/evidence.go`：
+   有活跃冻结节且证据缺失 / 与 `(version_hash, artifact_hash)` 不一致 ⇒ 409 `evidence_missing` /
+   `evidence_mismatch`，active 指针不动；没有活跃冻结节 ⇒ `not_evaluated`，响应原样回显、不阻断 V1）
+   → **再过影子门禁**（I-V25.P6，`guardBaselineReplacement`）→ 写
    `active_version_hash` + `active_artifact_hash`（`validated→promoted`）
+   - 证据本身不来自 promote body：唯一写入面是 `POST /internal/strategies/{id}/evidence`（service-only），
+     落 `strategy.frozen_champions` 的 `evidence_id` / `evidence_hash` / `review_refs` / `protocol_ref`
+     （现有列，不新增；同身份重登记幂等）。promote body 带证据字段 ⇒ 400 `invalid_request`。
    - **替换线上基线**（当前 active 非空且与候选不同）必须携带 `shadow` 对照：口径 `out_of_sample`、
      基线条目 = 当前 active、候选项 = 本次 promote 目标、每条预注册指标 `met=true`；任一不成立 409 分码拒绝，
      active 指针不动、审计行不写。
@@ -116,6 +122,7 @@ verified-by: V3 M4 T2——新增模型账链路（制品 / 校准 / 回退策�
 | 源码改但 hash 没变 | 版本混乱 | canonical 化规则固定；`VersionHash` 输入集冻结 |
 | 校验被绕过 | 跑不可信字节码 | `promote` 只能从 `validated` 出发，`built`/`rejected` 一律 409 |
 | 用样本内 / 未达标对照替换线上基线 | 线上换成没被证明更好的版本 | 影子门禁（I-V25.P6）在写 active 前拒绝：`shadow_evidence_missing` / `shadow_in_sample` / `shadow_metrics_not_met` / `shadow_baseline_mismatch` / `shadow_candidate_mismatch` / `shadow_baseline_missing` / `baseline_history_gap` 全部 409，审计不落行 |
+| 有冻结节却无证据 / 证据指向别的资产 | 无凭证晋升，冻结节身份与线上字节脱钩 | P1D 证据门禁在写 active 前拒绝：`evidence_missing` / `evidence_mismatch` 409；无活跃冻结节是 `not_evaluated`（响应回显，不冒充 passed） |
 | 基线被清空后静默重建 | 无对照的版本直接上线 | `strategy_definitions.baseline_established` 记住「曾建过基线」，deprecate 后不回滚 ⇒ 重建一律 `baseline_history_gap` |
 | 无 active 版本 | 引擎静默用内置策略 | **禁止**：404 `no_active_version` |
 | 版本 hash 不存在 | 引擎回退 latest | **禁止**：404 `version_not_found` |

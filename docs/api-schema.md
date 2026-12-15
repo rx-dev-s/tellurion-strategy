@@ -6,10 +6,11 @@ verified-by: 2026-12-08 V3 M3c T12——新增退役生命周期账两条端点�
 
 # API Schema — tellurion-strategy
 
-> **实现状态（2026-12-08 复核）**：20 个业务端点——**8 条公开读**（`versions` / `promotions` / `builds/{job_id}` / `resolve` / `artifact` +
+> **实现状态（2026-12-15 复核）**：22 个业务端点——**8 条公开读**（`versions` / `promotions` / `builds/{job_id}` / `resolve` / `artifact` +
 > V3 M2 T4 的 `strategy-definitions` 读面 / `frozen-state` + V3 M3c T12 的 `strategy-lifecycle` 读面）
-> + **12 条受保护写**（5 条资产写 create / source / build / validate / deprecate，`/promote`，2 条 `/internal/*`，
-> V3 M2 T4 的定义聚合登记 / freeze / unfreeze，V3 M3c T12 的生命周期迁移）——由 `internal/httpapi` 落地，
+> + **14 条受保护写**（5 条资产写 create / source / build / validate / deprecate，`/promote`，3 条 `/internal/*`
+> （artifact 回填 / build 回写 / **P1D 证据登记**），V3 M2 T4 的定义聚合登记 / freeze / unfreeze，
+> V3 M3c T12 的生命周期迁移，C3 的 draft build）——由 `internal/httpapi` 落地，
 > 另有 2 条公开探针；语义在 `internal/asset.Service`（均是标准库 `net/http`，不是 gin）。写侧收紧按 2026-11-12 裁决 A 的**跨仓两步走**完成：
 > agent 侧带 token 能力先发布（`tellurion-agent@a59631e`），本仓随后把 5 条写端点并入 `servedPolicy`（`internal/httpapi/policy.go:20-29`），
 > 中间不留断链窗口；见 ADR-0005 与 `docs/TASKS.md` 的 `STRAT-WRITE-AUTH-ROLLOUT`。
@@ -50,7 +51,7 @@ verified-by: 2026-12-08 V3 M3c T12——新增退役生命周期账两条端点�
 | POST | `/api/strategies/{id}/build` | 触发编译（异步 job）→ artifact + `artifact_hash` → 202 `{"job_id": ...}` |
 | POST | `/api/strategies/drafts/build` | 不落定义的同步编译（C3）：源码 + 载体元数据 → 200 `{artifact_hash, size_bytes, exports, imports, compile_log, toolchain}`；形状错误 400 + `error_code` |
 | POST | `/api/strategies/{id}/versions/{hash}/validate` | 静态校验（imports 白名单 / 体积 / 内存上限）→ 200 artifact 视图 |
-| POST | `/api/strategies/{id}/versions/{hash}/promote` | 标为可用（写 `active_version_hash` / `active_artifact_hash`）→ 200 artifact 视图；**替换线上基线**时必须在 body 携带 `shadow` 对照凭证（I-V25.P6） |
+| POST | `/api/strategies/{id}/versions/{hash}/promote` | 标为可用（写 `active_version_hash` / `active_artifact_hash`）→ 200 artifact 视图 + `evidence{decision, reasons, ...}`；**替换线上基线**时必须在 body 携带 `shadow` 对照凭证（I-V25.P6）；**有活跃冻结节**时还读冻结节证据（P1D，见下） |
 | POST | `/api/strategies/{id}/versions/{hash}/deprecate` | 下线（不删，历史回测仍可解析）→ 200 artifact 视图 |
 | GET | `/api/strategies/{id}/versions` | 版本列表（status / hash / toolchain）；无版本返回 `[]`（不是 `null`） |
 | GET | `/api/strategies/{id}/builds/{job_id}` | 查询 build 作业（`202` 返回的 `job_id`）；跨重启可查，路径 id 必须与作业归属一致 |
@@ -112,6 +113,31 @@ body 形状（可选；只在替换时必需）：
 > 放行后审计行落 `baseline_identity_hash`（基线身份内容寻址 hash）与 `shadow_report_ref`，
 > 读面 `/promotions` 一并返回。
 
+### promote 的冻结节证据门禁（P1D，2026-12-15）
+
+> 目标（v2 目标 §6 P1d）：晋升前必须能回答「有没有一份已通过的 5+1 verdict 支撑这份资产」。
+> **证据的唯一载体是 `strategy.frozen_champions` 的现有列**（`evidence_id` / `evidence_hash` /
+> `review_refs` / `protocol_ref`），不新增列、不建第二本证据账；证据不是 promote body 的一部分。
+
+- **写入面（裁决 A）**：`POST /internal/strategies/{id}/evidence`（service-only，内部凭据）。
+  public 面不可写：promote body 带 `evidence*` / `verdict*` 任何字段 ⇒ 400 `invalid_request`
+  （严格解码），**不允许调用方自报 `pass`**。登记与 freeze 是同一张表的同一次 append；
+  同身份（`set_hash`）重登记幂等 200，`Freeze` 保持重复 409 `already_frozen`。
+- **判定三态**（`internal/asset/evidence.go`）：`passed` / `rejected` / `not_evaluated`；
+  只有 `passed` 让门禁的 `Promote()` 为真。
+
+| 情形 | 返回 |
+|---|---|
+| 有活跃冻结节，但证据字段缺失（`evidence_id` / `evidence_hash` / `protocol_ref` / `review_refs<2`） | 409 `evidence_missing`（fail-closed：有冻结节就必须有证据） |
+| 有活跃冻结节，冻结的 `(version_hash, artifact_hash)` 与 promote 目标不一致 | 409 `evidence_mismatch` |
+| 有活跃冻结节，证据与目标逐项一致 | 200，响应 `evidence.decision=passed` |
+| **没有**活跃冻结节 | 200，响应 `evidence.decision=not_evaluated`；**不冒充 passed**，V1 builtin / wasm 按既有逻辑继续 |
+
+> `not_evaluated` 是「判不了」而不是「通过」：promote 响应必须原样回显，调用方不得把它读成证据已核。
+> 本门禁**不接** V2 门禁（`I-V43.P2` 仍 `not_evaluated`：无参数包生产者，接进 V1 promote 会锁死 V1）；
+> 「无冻结节是否收紧为拒绝」要等 P1b verdict 真实产出，见 `docs/TASKS.md` 的
+> `STRATEGY-V2-P1D-EVIDENCE-REGISTRATION`。
+
 ### 读侧（引擎用前两个；promotions 供回测入口的 AI 闸门）
 
 | 方法 | 路径 | 用途 |
@@ -166,10 +192,11 @@ body 形状（可选；只在替换时必需）：
 | 无活跃冻结节却解冻 | 409 `not_frozen` |
 | 冻结期 deprecate **冻结版本**（path hash == 冻结节 `version_hash`） | 409 `strategy_frozen` |
 
-> **既有路由不动（V2 语义边界）**：build / validate / promote / resolve / artifact / versions / promotions
-> 一行未改；冻结期只拦「登记不同定义」与「deprecate 冻结版本」两条写路径，其余写操作（含 promote /
-> validate / deprecate 非冻结版本）仍走 V2 状态机——冻结锁的是**策略聚合身份**（definition_hash）与
-> 被冻结版本的退役权，不是整个资产面的写锁。跨策略互不影响。
+> **既有路由不动（V2 语义边界）**：build / validate / resolve / artifact / versions / promotions
+> 一行未改；冻结期只拦「登记不同定义」与「deprecate 冻结版本」两条写路径。**唯一增量是 promote 读冻结节**
+> （P1D，2026-12-15）：有活跃冻结节时证据缺失 / 不匹配即 409；没有活跃冻结节 ⇒ `not_evaluated`，
+> 既有 V1 语义（含 promote / validate / deprecate 非冻结版本）保持不变。冻结锁的是**策略聚合身份**
+> （definition_hash）与冻结版本的证据 / 退役权，不是整个资产面的写锁。跨策略互不影响。
 
 ### 退役生命周期账（V3 M3c T12，2026-12-08）
 
@@ -229,6 +256,7 @@ body 形状（可选；只在替换时必需）：
 | POST | `/api/strategies/{id}/versions/{hash}/promote` | `service` |
 | POST | `/internal/strategies/{id}/artifacts` | `service` |
 | POST | `/internal/strategies/{id}/builds/{job_id}` | `service` |
+| POST | `/internal/strategies/{id}/evidence` | `service`（P1D 证据登记，2026-12-15） |
 | POST | `/api/strategy-lifecycle/{definition_hash}/transitions` | `service`（V3 M3c T12，2026-12-08） |
 
 - 凭证：`Authorization: Bearer <access token>`（service token = kit `IssueServiceToken`，`role=service`）。
@@ -265,6 +293,7 @@ body 形状（可选；只在替换时必需）：
 |---|---|---|
 | POST | `/internal/strategies/{id}/artifacts` | 编译服务回填 artifact（base64 字节 + hash 自证 + imports 自证）→ 201 artifact 视图 |
 | POST | `/internal/strategies/{id}/builds/{job_id}` | 编译进程回写 build job 状态：body `{state, artifact_hash, error_code, error}` → 200 BuildJob |
+| POST | `/internal/strategies/{id}/evidence` | **P1D 证据登记**（service-only）：body 与 freeze 同形（`definition_hash` / `artifact_hash` / `version_hash` / `protocol_ref` / `evidence_id` / `evidence_hash` / `review_refs` / `approved_by` / `approved_at`）→ 201 冻结节；同身份重登记幂等 200。写入的就是 `strategy.frozen_champions` 的现有证据列，不新增列 |
 
 > **build job 状态机（QT-41c）**：`queued → running → succeeded | failed`，`queued` 可直接到终态；
 > 同终态重复上报幂等；终态不可回退。非法状态 / 未知值 → 400 `invalid_request`；不允许的跃迁 → 409 `invalid_transition`。
@@ -300,6 +329,8 @@ body 形状（可选；只在替换时必需）：
 | 凭证里的候选不是本次 promote 目标 | 409 + `shadow_candidate_mismatch` | 对照的候选必须就是本次要上线的字节 |
 | 没有线上基线却携带对照 | 409 + `shadow_baseline_missing` | 首次建立基线不带对照；有历史基线时先修复 active 指针 |
 | 建立过基线但当前 active 为空（deprecate / 被改状态） | 409 + `baseline_history_gap` | 显式拒绝重建；按运维流程恢复 active 后再走对照，不得静默重建基线 |
+| 有活跃冻结节但证据字段缺失（P1D） | 409 + `evidence_missing` | 用 `POST /internal/strategies/{id}/evidence` 补登记证据；public 面不可补写 |
+| 有活跃冻结节但证据指向的版本 / 制品不是本次 promote 目标（P1D） | 409 + `evidence_mismatch` | 晋升目标与冻结身份不一致；改目标或按流程解冻后重新冻结，不得绕过 |
 | 超过令牌桶 | 429 + `rate_limited`（带 `Retry-After`） | 按 `Retry-After` 退避 |
 | 受保护路由未装配鉴权闸 | 503 + `auth_unavailable` | 部署缺陷，拒绝流量 |
 | 策略不存在 | 404 + `strategy_not_found` | 拒绝 |
@@ -400,6 +431,16 @@ body 形状（可选；只在替换时必需）：
 
 > `errLifecycleUnavailable` → 503 `lifecycle_unavailable`（账本未装配；读不到 ≠ 空账，
 > 不许伪装成「一切 active」）。读面另有 `ErrInvalidDefinitionHash` 一条 400。
+
+### 2.1.3 P1D 证据门禁哨兵（`internal/asset`，2026-12-15）
+
+| 哨兵（`asset.`） | HTTP | wire code | 触发 |
+|---|---|---|---|
+| `ErrEvidenceMissing` | 409 | `evidence_missing` | 有活跃冻结节，但 `evidence_id` / `evidence_hash` / `protocol_ref` / `review_refs`（≥2）缺失 |
+| `ErrEvidenceMismatch` | 409 | `evidence_mismatch` | 冻结节证据指向的 `(version_hash, artifact_hash)` 与 promote 目标不一致 |
+
+> 「没有活跃冻结节」不是哨兵而是 `not_evaluated`（`evidence.decision` 回显）：不阻断 V1，
+> 也不冒充 passed。判定实现在 `internal/asset/evidence.go`（纯函数，零 IO）。
 
 ### 2.2 编译链路七类失败语义（G4 ①）
 
@@ -595,7 +636,7 @@ QT-41b ③-⑤ 那句「Resolve/Fetch/Verify/Mount 分界」漏了 Compile 且�
 | 3 | `POST /api/strategies/{id}/build` | v1 | 400 `invalid_request` / `unsupported_carrier` / `unsupported_toolchain`；404 `version_not_found`；503 `compile_unavailable`。**builtin 恒 400**，文案指向 `validate → promote`（ADR-0006） |
 | 3b | `POST /api/strategies/drafts/build` | v1 | 请求 `{carrier, abi_version, entry, source, toolchain?}`；200 `{artifact_hash, size_bytes, imports, exports, compile_log, toolchain}`；400 `invalid_request` / `unsupported_carrier` / `unsupported_toolchain` / `entry_export_missing` / `imports_not_allowed` / `source_compile_failed`（draft 的建议码）/ `toolchain_failed`；413 `payload_too_large`；503 `compile_unavailable`。**不落定义、不登记 artifact、不写 build_jobs** |
 | 4 | `POST /api/strategies/{id}/versions/{hash}/validate` | v1 | 400 `invalid_request` / `unsupported_toolchain`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `artifact_invalid` / `imports_not_allowed`。**builtin 不产 404 `artifact_not_found`**：改校验定义 / 源 / capability 结构契约，回 200 且 `artifact_hash=""`（ADR-0006） |
-| 5 | `POST /api/strategies/{id}/versions/{hash}/promote` | v1 | 400 `invalid_request` / `actor_required` / `shadow_evidence_invalid`；401 `unauthenticated`；403 `forbidden`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `artifact_invalid` / `imports_not_allowed` / `invalid_transition` / `shadow_evidence_missing` / `shadow_in_sample` / `shadow_metrics_not_met` / `shadow_baseline_mismatch` / `shadow_candidate_mismatch` / `shadow_baseline_missing` / `baseline_history_gap`；500 `audit_failed`；503 `auth_unavailable`。**builtin 允许版本级激活**：只写 `active_version_hash`，回 200 且 `artifact_hash=""`（ADR-0006）；dsl / external 仍 400 `unsupported_carrier` |
+| 5 | `POST /api/strategies/{id}/versions/{hash}/promote` | v1 | 400 `invalid_request` / `actor_required` / `shadow_evidence_invalid`；401 `unauthenticated`；403 `forbidden`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `artifact_invalid` / `imports_not_allowed` / `invalid_transition` / `shadow_evidence_missing` / `shadow_in_sample` / `shadow_metrics_not_met` / `shadow_baseline_mismatch` / `shadow_candidate_mismatch` / `shadow_baseline_missing` / `baseline_history_gap` / **`evidence_missing` / `evidence_mismatch`（P1D：有活跃冻结节时）**；500 `audit_failed`；503 `auth_unavailable`。**builtin 允许版本级激活**：只写 `active_version_hash`，回 200 且 `artifact_hash=""`（ADR-0006）；dsl / external 仍 400 `unsupported_carrier`。**响应带 `evidence{decision, reasons, freeze_id, evidence_id, evidence_hash}`**：无活跃冻结节时 `decision=not_evaluated`（不冒充 passed） |
 | 6 | `POST /api/strategies/{id}/versions/{hash}/deprecate` | v1 | 400 `invalid_request`；404 `strategy_not_found` / `version_not_found` / `artifact_not_found`；409 `ambiguous_artifact` / `invalid_transition` / **`strategy_frozen`**（V3 M2 T4：冻结期 deprecate 冻结版本；其余版本走 V2 语义） |
 | 7 | `GET /api/strategies/{id}/versions` | v1 | 400 `invalid_request`（分页参数）；404 `strategy_not_found` |
 | 8 | `GET /api/strategies/{id}/builds/{job_id}` | v1 | 404 `job_not_found` |
@@ -613,7 +654,8 @@ QT-41b ③-⑤ 那句「Resolve/Fetch/Verify/Mount 分界」漏了 Compile 且�
 | 20 | `GET /api/strategy-definitions/{id}/frozen-state` | v1 | 500 `internal`（活跃冻结节多于一行 = 存储损坏）；503 `registry_unavailable` |
 | 21 | `POST /api/strategy-lifecycle/{definition_hash}/transitions` | v1 | 400 `invalid_request`（未知字段 / 尾部多余内容 / 契约 `Validate` 失败：非法边、`reason` / `actor` / `approver` / `evidence_refs` / `freeze_id` / `transition_hash` 任一不合形状）；401 `unauthenticated`；403 `forbidden`；409 `lifecycle_transition_duplicate` / `lifecycle_state_mismatch` / `lifecycle_terminal_state` / `lifecycle_rollback_unknown` / `lifecycle_freeze_mismatch`；503 `auth_unavailable` / `lifecycle_unavailable` |
 | 22 | `GET /api/strategy-lifecycle/{definition_hash}` | v1 | 400 `invalid_request`（`definition_hash` 不是 64 位小写 hex）；503 `lifecycle_unavailable` |
+| 23 | `POST /internal/strategies/{id}/evidence` | v1 | 400 `invalid_request`（证据 / 冻结节形状不合法，contracts `frozen.Validate`）；401 `unauthenticated`；403 `forbidden`；409 `definition_not_registered` / `frozen_set_mismatch` / `already_frozen`（同身份重登记幂等 200，不同身份 409）；503 `registry_unavailable` / `auth_unavailable` |
 
-- **429 `rate_limited`**：1–12、15–19 与 21–22 全部适用（按身份令牌桶，超限带 `Retry-After`）。探针 13–14 豁免。
+- **429 `rate_limited`**：1–12、15–19、21–23 全部适用（按身份令牌桶，超限带 `Retry-After`）。探针 13–14 豁免。
 - **500 `internal`**：所有端点的兜底，只用于真正的服务端故障；promote 的审计故障用更精确的 `audit_failed`。
-- **401 / 403 / 503 `auth_unavailable`**：只出现在受保护的写面（5、11、12、21）。
+- **401 / 403 / 503 `auth_unavailable`**：只出现在受保护的写面（5、11、12、21、23）。

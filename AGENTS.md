@@ -6,10 +6,10 @@
 
 策略**资产**服务：策略定义 / 版本 / artifact / resolve（编译与执行三分里的"资产"这一分）。**策略运行时不做成服务**——逐 bar 执行留在 core 进程内。
 
-**状态**：✅ 资产服务落地（2026-12-08 复核）——`internal/asset`（Memory + PG Store、启动迁移、两级缓存、latest TTL、job 持久化、
-14 个内置策略登记、so 符号校验）+ `internal/httpapi`（20 个业务端点：**8 条公开读** + **12 条受保护写**——5 条资产写
-create / source / build / validate / deprecate 已收紧，加 `/promote` + 2 条 `/internal/*`，V3 M2 T4 的定义聚合登记 / freeze / unfreeze，
-V3 M3c T12 的生命周期迁移，均只认 `service`；另有 2 条探针）
+**状态**：✅ 资产服务落地（2026-12-15 复核）——`internal/asset`（Memory + PG Store、启动迁移、两级缓存、latest TTL、job 持久化、
+14 个内置策略登记、so 符号校验、P1D promote 读冻结节证据门禁）+ `internal/httpapi`（22 个业务端点：**8 条公开读** + **14 条受保护写**——5 条资产写
+create / source / build / validate / deprecate 已收紧，加 `/promote` + 3 条 `/internal/*`（artifact 回填 / build 回写 /
+**P1D 证据登记**），V3 M2 T4 的定义聚合登记 / freeze / unfreeze，V3 M3c T12 的生命周期迁移，C3 draft build，均只认 `service`；另有 2 条探针）
 + `internal/lifecycle`（V3 M3c T12：退役生命周期账，append-only；**没有任何后台自动迁移**，唯一写入口是 `POST /api/strategy-lifecycle/{definition_hash}/transitions`）
 + `internal/model`（V3 M4 T2：模型制品 / 校准 / 回退策略 / 服务配置四张 append-only 账；再训练 / 回退 / 退役**复用** `internal/lifecycle` 的八态，制品身份只进迁移行 `evidence_refs` 坐标，无第二套状态机、无 HTTP 端点、无后台循环）
 + `internal/compile`（真 TinyGo 0.34.0 锁与 `-no-debug`）

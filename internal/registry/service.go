@@ -244,9 +244,34 @@ type FreezeInput struct {
 // frozen，不自造）→ 校验冻结节指到**已登记**的聚合且 artifact / version 与登记
 // 行一致 → 活跃冻结节唯一 → 落行。
 func (s *Service) Freeze(ctx context.Context, strategyID string, in FreezeInput) (frozen.Champion, error) {
+	champion, _, err := s.registerChampion(ctx, strategyID, in, false)
+	return champion, err
+}
+
+// RegisterEvidence 是 P1D 的**证据登记**写入面（internal/httpapi 的
+// `POST /internal/strategies/{id}/evidence`，内部凭据）。
+//
+// 证据的落点就是冻结节：`frozen_champions` 的 `evidence_id` / `evidence_hash` /
+// `review_refs` / `protocol_ref` 已经是证据 bundle 的引用位（契约 `frozen.Champion`
+// 把它们都算进 `set_hash`），本仓**不新增列、不建第二本证据账**。因此证据登记与
+// 冻结是**同一次 append**；区别只在重试语义：
+//
+//   - `Freeze`：已有活跃冻结节 ⇒ 409 `already_frozen`（人工冻结的既有语义不变）；
+//   - `RegisterEvidence`：活跃冻结节身份（`set_hash`）与本次登记逐字相同 ⇒ 幂等
+//     返回既有行（reused=true），内部调用方可以安全重试；不同 ⇒ 仍 409。
+//
+// 请求方永远不能自报 `pass`：证据的身份（`set_hash` / `freeze_id`）由契约复算，
+// public 的 promote body 不接受任何证据字段（写入面只在这里）。
+func (s *Service) RegisterEvidence(ctx context.Context, strategyID string, in FreezeInput) (frozen.Champion, bool, error) {
+	return s.registerChampion(ctx, strategyID, in, true)
+}
+
+// registerChampion 是 Freeze / RegisterEvidence 的共用实现。
+// idempotent=true 时，同 `set_hash` 的活跃冻结节按幂等处理（不写第二行）。
+func (s *Service) registerChampion(ctx context.Context, strategyID string, in FreezeInput, idempotent bool) (frozen.Champion, bool, error) {
 	strategyID = strings.TrimSpace(strategyID)
 	if strategyID == "" {
-		return frozen.Champion{}, fmt.Errorf("%w: strategy id is required", asset.ErrInvalidParameter)
+		return frozen.Champion{}, false, fmt.Errorf("%w: strategy id is required", asset.ErrInvalidParameter)
 	}
 	champion := frozen.Champion{
 		DefinitionHash: strings.TrimSpace(in.DefinitionHash),
@@ -263,42 +288,69 @@ func (s *Service) Freeze(ctx context.Context, strategyID string, in FreezeInput)
 	// 里 fail-closed，不得自报。
 	setHash, err := champion.ComputeSetHash()
 	if err != nil {
-		return frozen.Champion{}, fmt.Errorf("%w: %v", asset.ErrInvalidParameter, err)
+		return frozen.Champion{}, false, fmt.Errorf("%w: %v", asset.ErrInvalidParameter, err)
 	}
 	champion.SetHash = setHash
 	freezeID, err := frozen.ComputeFreezeID(setHash, champion.ApprovedBy, champion.ApprovedAt)
 	if err != nil {
-		return frozen.Champion{}, fmt.Errorf("%w: %v", asset.ErrInvalidParameter, err)
+		return frozen.Champion{}, false, fmt.Errorf("%w: %v", asset.ErrInvalidParameter, err)
 	}
 	champion.FreezeID = freezeID
 	if err := champion.Validate(); err != nil {
-		return frozen.Champion{}, fmt.Errorf("%w: %v", asset.ErrInvalidParameter, err)
+		return frozen.Champion{}, false, fmt.Errorf("%w: %v", asset.ErrInvalidParameter, err)
 	}
 
 	// 冻结节必须指到已登记的聚合（不得空指），且 artifact / version 与登记行一致。
 	agg, err := s.store.GetAggregate(ctx, strategyID, champion.DefinitionHash)
 	if err != nil {
 		if isNotFound(err) {
-			return frozen.Champion{}, fmt.Errorf("%w: definition %s is not registered for strategy %s",
+			return frozen.Champion{}, false, fmt.Errorf("%w: definition %s is not registered for strategy %s",
 				ErrDefinitionNotRegistered, champion.DefinitionHash, strategyID)
 		}
-		return frozen.Champion{}, err
+		return frozen.Champion{}, false, err
 	}
 	if agg.ArtifactHash != champion.ArtifactHash || agg.VersionHash != champion.VersionHash {
-		return frozen.Champion{}, fmt.Errorf("%w: freeze points at (version=%s, artifact=%s) but the registered aggregate is (version=%s, artifact=%s)",
+		return frozen.Champion{}, false, fmt.Errorf("%w: freeze points at (version=%s, artifact=%s) but the registered aggregate is (version=%s, artifact=%s)",
 			ErrFrozenSetMismatch, champion.VersionHash, champion.ArtifactHash, agg.VersionHash, agg.ArtifactHash)
 	}
 
-	if _, ok, err := s.store.ActiveFreeze(ctx, strategyID); err != nil {
-		return frozen.Champion{}, err
+	if active, ok, err := s.store.ActiveFreeze(ctx, strategyID); err != nil {
+		return frozen.Champion{}, false, err
 	} else if ok {
-		return frozen.Champion{}, fmt.Errorf("%w: strategy %s already has an active freeze", ErrAlreadyFrozen, strategyID)
+		if idempotent && active.Champion.SetHash == champion.SetHash {
+			return active.Champion, true, nil
+		}
+		return frozen.Champion{}, false, fmt.Errorf("%w: strategy %s already has an active freeze", ErrAlreadyFrozen, strategyID)
 	}
 
 	if err := s.store.SaveFreeze(ctx, Freeze{StrategyID: strategyID, Champion: champion}); err != nil {
-		return frozen.Champion{}, err
+		return frozen.Champion{}, false, err
 	}
-	return champion, nil
+	return champion, false, nil
+}
+
+// PromotionEvidence 实现 `asset.FrozenEvidenceReader`：只读该策略的活跃冻结节
+// （P1D：promote 读冻结节）。没有活跃冻结节 ⇒ ok=false；读失败 ⇒ error
+// （读不到 ≠ 没有证据，调用方必须 fail-closed）。
+func (s *Service) PromotionEvidence(ctx context.Context, strategyID string) (asset.FrozenEvidence, bool, error) {
+	freeze, ok, err := s.store.ActiveFreeze(ctx, strings.TrimSpace(strategyID))
+	if err != nil || !ok {
+		return asset.FrozenEvidence{}, ok, err
+	}
+	c := freeze.Champion
+	return asset.FrozenEvidence{
+		FreezeID:       c.FreezeID,
+		SetHash:        c.SetHash,
+		DefinitionHash: c.DefinitionHash,
+		VersionHash:    c.VersionHash,
+		ArtifactHash:   c.ArtifactHash,
+		ProtocolRef:    c.ProtocolRef,
+		EvidenceID:     c.EvidenceID,
+		EvidenceHash:   c.EvidenceHash,
+		ReviewRefs:     append([]string(nil), c.ReviewRefs...),
+		ApprovedBy:     c.ApprovedBy,
+		ApprovedAt:     c.ApprovedAt,
+	}, true, nil
 }
 
 // Unfreeze 解冻活跃冻结节：actor / reason / ref 三件必填（缺一 ⇒ 400
