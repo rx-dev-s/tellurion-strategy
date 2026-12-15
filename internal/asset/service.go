@@ -749,54 +749,76 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 	if err != nil {
 		return ResolveResult{}, err
 	}
-	if parsed.IsLatest() && s.cache != nil {
-		if cached, ok := s.cache.Latest(id); ok {
-			return cached, nil
-		}
+	if parsed.IsLatest() {
+		return s.resolveLatest(ctx, id)
 	}
+	return s.resolveByHash(ctx, id, parsed.Hash)
+}
+
+// loadResolveBase 读定义的当前态：定义本身与其阶段。
+func (s *Service) loadResolveBase(ctx context.Context, id string) (Definition, Stage, error) {
 	def, err := s.store.GetDefinition(ctx, id)
 	if err != nil {
-		return ResolveResult{}, err
+		return Definition{}, "", err
 	}
 	// 阶段是资产聚合的当前态：详情读面必须回它（否则调用方只能靠 promote
 	// 响应猜「现在在哪一级」）。latest 结果会进缓存，promote 成功时统一失效。
 	stage, err := s.store.Stage(ctx, id)
 	if err != nil {
+		return Definition{}, "", err
+	}
+	return def, stage, nil
+}
+
+// resolveLatest 解 latest 引用：先查缓存，再按定义上的 active 指针取版本或 artifact。
+func (s *Service) resolveLatest(ctx context.Context, id string) (ResolveResult, error) {
+	if s.cache != nil {
+		if cached, ok := s.cache.Latest(id); ok {
+			return cached, nil
+		}
+	}
+	def, stage, err := s.loadResolveBase(ctx, id)
+	if err != nil {
 		return ResolveResult{}, err
 	}
-	if parsed.IsLatest() {
-		if def.ActiveVersionHash == "" {
-			return ResolveResult{}, fmt.Errorf("%w: %s", ErrNoActiveVersion, id)
-		}
-		// builtin 的生效指针只有 version：active_artifact_hash 为空是契约的一部分
-		// （ADR-0006）。运行时按 entry 名解析内置实现，size / imports / toolchain
-		// 都没有意义，这里明确回空而不是漏字段。
-		if def.Carrier == CarrierBuiltin {
-			version, err := s.store.GetVersion(ctx, id, def.ActiveVersionHash)
-			if err != nil {
-				return ResolveResult{}, err
-			}
-			result := builtinResolveResult(def, version, stage)
-			if s.cache != nil {
-				s.cache.PutLatest(id, result)
-			}
-			return result, nil
-		}
-		if def.ActiveArtifactHash == "" {
-			return ResolveResult{}, fmt.Errorf("%w: %s", ErrNoActiveVersion, id)
-		}
-		a, err := s.store.GetArtifact(ctx, id, def.ActiveArtifactHash)
+	if def.ActiveVersionHash == "" {
+		return ResolveResult{}, fmt.Errorf("%w: %s", ErrNoActiveVersion, id)
+	}
+	// builtin 的生效指针只有 version：active_artifact_hash 为空是契约的一部分
+	// （ADR-0006）。运行时按 entry 名解析内置实现，size / imports / toolchain
+	// 都没有意义，这里明确回空而不是漏字段。
+	if def.Carrier == CarrierBuiltin {
+		version, err := s.store.GetVersion(ctx, id, def.ActiveVersionHash)
 		if err != nil {
 			return ResolveResult{}, err
 		}
-		result := buildResolveResult(def, a, stage)
+		result := builtinResolveResult(def, version, stage)
 		if s.cache != nil {
 			s.cache.PutLatest(id, result)
 		}
 		return result, nil
 	}
+	if def.ActiveArtifactHash == "" {
+		return ResolveResult{}, fmt.Errorf("%w: %s", ErrNoActiveVersion, id)
+	}
+	a, err := s.store.GetArtifact(ctx, id, def.ActiveArtifactHash)
+	if err != nil {
+		return ResolveResult{}, err
+	}
+	result := buildResolveResult(def, a, stage)
+	if s.cache != nil {
+		s.cache.PutLatest(id, result)
+	}
+	return result, nil
+}
 
-	if a, err := s.store.GetArtifact(ctx, id, parsed.Hash); err == nil {
+// resolveByHash 解 64 hex / id@hash 引用：先按 artifact_hash，再按 version_hash。
+func (s *Service) resolveByHash(ctx context.Context, id, hash string) (ResolveResult, error) {
+	def, stage, err := s.loadResolveBase(ctx, id)
+	if err != nil {
+		return ResolveResult{}, err
+	}
+	if a, err := s.store.GetArtifact(ctx, id, hash); err == nil {
 		if a.Status == StatusRejected {
 			return ResolveResult{}, fmt.Errorf("%w: artifact %s is rejected", ErrInvalidArtifact, a.ArtifactHash)
 		}
@@ -808,20 +830,20 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 	// builtin 没有 artifact 可按；hash 只能是版本 hash，且必须是当前生效版本，
 	// 否则给 no_active_version（与 wasm/so 的「版本无 promoted artifact」同语义）。
 	if def.Carrier == CarrierBuiltin {
-		version, err := s.store.GetVersion(ctx, id, parsed.Hash)
+		version, err := s.store.GetVersion(ctx, id, hash)
 		if err != nil {
 			return ResolveResult{}, err
 		}
 		if def.ActiveVersionHash != version.VersionHash {
-			return ResolveResult{}, fmt.Errorf("%w: version %s is not the active builtin version", ErrNoActiveVersion, parsed.Hash)
+			return ResolveResult{}, fmt.Errorf("%w: version %s is not the active builtin version", ErrNoActiveVersion, hash)
 		}
 		return builtinResolveResult(def, version, stage), nil
 	}
 
-	if _, err := s.store.GetVersion(ctx, id, parsed.Hash); err != nil {
+	if _, err := s.store.GetVersion(ctx, id, hash); err != nil {
 		return ResolveResult{}, err
 	}
-	artifacts, err := s.store.ArtifactsForVersion(ctx, id, parsed.Hash)
+	artifacts, err := s.store.ArtifactsForVersion(ctx, id, hash)
 	if err != nil {
 		return ResolveResult{}, err
 	}
@@ -830,7 +852,7 @@ func (s *Service) Resolve(ctx context.Context, id, ref string) (ResolveResult, e
 			return buildResolveResult(def, a, stage), nil
 		}
 	}
-	return ResolveResult{}, fmt.Errorf("%w: version %s has no promoted artifact", ErrNoActiveVersion, parsed.Hash)
+	return ResolveResult{}, fmt.Errorf("%w: version %s has no promoted artifact", ErrNoActiveVersion, hash)
 }
 
 // ArtifactForVersion 是 R2：按版本 hash（+ 可选 toolchain）取字节。
