@@ -55,7 +55,11 @@ func TestStageAdvanceIsMonotonic(t *testing.T) {
 	if _, err := svc.Promote(ctx, def.ID, v.VersionHash, "", nil); err != nil {
 		t.Fatalf("不带 stage 的 promote（既有语义）: %v", err)
 	}
-	if stage, _ = store.Stage(ctx, def.ID); stage != StageDraft {
+	stage, err = store.Stage(ctx, def.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stage != StageDraft {
 		t.Fatalf("不带 stage 的 promote 推进了阶段：%q", stage)
 	}
 
