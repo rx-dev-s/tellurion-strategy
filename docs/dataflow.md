@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-08
-verified-by: V3 M4 T2——新增模型账链路（制品 / 校准 / 回退策略 / 服务配置四表 append-only；再训练 / 回退 / 退役复用 `lifecycle_transitions`，制品身份只进 `evidence_refs` 坐标，无后台自动迁移）。此前：V3 M3c T12——新增生命周期迁移链路（唯一写入口是 HTTP handler，无定时器 / 无自动迁移；历史性校验 + advisory lock + append-only INSERT；冻结点只读）。此前：I-V25.P6 影子门禁接入 promote 主链路——替换线上基线先过 `guardBaselineReplacement`（写 active 之前，409 分码拒绝、审计不落行），放行后审计落 `baseline_identity_hash` / `shadow_report_ref`；失败模式表补三行。此前：2026-11-11 文档对齐审计——contracts pin 记 `v0.9.0`（`version_hash` 域标签自 `v0.5.0` 起收编，值不变）；主链路与编译支线复核无变化
+verified-by: STRATEGY-V2-W5-V43-STAGE-GATE——promote 主链路增「阶段登记」腿（`stage` 目标；事务内定义行锁推导 from、只许单调前进，回退 / 跳级整体回滚）。此前：V3 M4 T2——新增模型账链路（制品 / 校准 / 回退策略 / 服务配置四表 append-only；再训练 / 回退 / 退役复用 `lifecycle_transitions`，制品身份只进 `evidence_refs` 坐标，无后台自动迁移）。此前：V3 M3c T12——新增生命周期迁移链路（唯一写入口是 HTTP handler，无定时器 / 无自动迁移；历史性校验 + advisory lock + append-only INSERT；冻结点只读）。此前：I-V25.P6 影子门禁接入 promote 主链路——替换线上基线先过 `guardBaselineReplacement`（写 active 之前，409 分码拒绝、审计不落行），放行后审计落 `baseline_identity_hash` / `shadow_report_ref`；失败模式表补三行。此前：2026-11-11 文档对齐审计——contracts pin 记 `v0.9.0`（`version_hash` 域标签自 `v0.5.0` 起收编，值不变）；主链路与编译支线复核无变化
 ---
 
 # Dataflow — tellurion-strategy
@@ -77,7 +77,12 @@ verified-by: V3 M4 T2——新增模型账链路（制品 / 校准 / 回退策�
      一律 409 `baseline_history_gap`，不允许静默重建。
    - 放行后审计行落 `baseline_identity_hash`（基线身份四项的内容寻址 hash）+ `shadow_report_ref`（Δ 报告坐标）；
      阈值、显著性与 Δ 报告内容**不在本仓**（analytics `I-V25.P3/P5`），本仓只判「是否已判达标」与身份自洽。
-6. 回测时：`GET .../resolve?ref=id@hash|latest|裸hash` → 元数据 → `GET .../artifact` 拉字节码（ETag = `artifact_hash`）
+   - **阶段登记**（I-V43.P4，2026-12-16）：body 可带 `stage`（目标阶段）。`from` **不由调用方给**——
+     `PromoteOnStage` / `SetActiveOnStage` 在读改写同一事务里锁定义行（PG `SELECT ... FOR UPDATE`，Memory 一把锁）
+     读 `strategy_definitions.stage`，只允许阶梯下一级（draft → shadow → production）；同阶段幂等、
+     回退（`demotion_rejected`）/ 跳级（`skip_level`）拒绝且整个事务回滚，不留「artifact 已 promoted、阶段没动」。
+     证据判定仍归 core `champion.StageGate`，本仓只判单调。
+6. 回测时：`GET .../resolve?ref=id@hash|latest|裸hash` → 元数据（含策略级 `stage`）→ `GET .../artifact` 拉字节码（ETag = `artifact_hash`）
 7. 引擎按 `artifact_hash` 缓存：**同 hash 第二次不再请求**
 8. 服务侧缓存（E/F 裁决，2026-10-24 落地）：
    - artifact 字节：L1 内存 LRU → L2 本地磁盘内容寻址（`<dir>/<hash[:2]>/<hash>`）→ 回源 PG；L2 读出必须重算 sha256 与文件名一致，
@@ -124,6 +129,7 @@ verified-by: V3 M4 T2——新增模型账链路（制品 / 校准 / 回退策�
 | 用样本内 / 未达标对照替换线上基线 | 线上换成没被证明更好的版本 | 影子门禁（I-V25.P6）在写 active 前拒绝：`shadow_evidence_missing` / `shadow_in_sample` / `shadow_metrics_not_met` / `shadow_baseline_mismatch` / `shadow_candidate_mismatch` / `shadow_baseline_missing` / `baseline_history_gap` 全部 409，审计不落行 |
 | 有冻结节却无证据 / 证据指向别的资产 | 无凭证晋升，冻结节身份与线上字节脱钩 | P1D 证据门禁在写 active 前拒绝：`evidence_missing` / `evidence_mismatch` 409；无活跃冻结节是 `not_evaluated`（响应回显，不冒充 passed） |
 | 基线被清空后静默重建 | 无对照的版本直接上线 | `strategy_definitions.baseline_established` 记住「曾建过基线」，deprecate 后不回滚 ⇒ 重建一律 `baseline_history_gap` |
+| 阶段被跳级 / 借回退绕过 | 制品越级上线或无据下行 | 阶段登记（I-V43.P4）在写 active 的同一事务里锁定义行：跳级 409 `skip_level`、回退 409 `demotion_rejected`、未知阶段 400 `invalid_stage`；拒绝即整体回滚 |
 | 无 active 版本 | 引擎静默用内置策略 | **禁止**：404 `no_active_version` |
 | 版本 hash 不存在 | 引擎回退 latest | **禁止**：404 `version_not_found` |
 | 同版本多工具链且未指定 | 服务替调用方猜 | 409 `ambiguous_artifact` |

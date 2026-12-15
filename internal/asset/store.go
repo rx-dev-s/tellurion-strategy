@@ -17,7 +17,14 @@ import (
 type Store interface {
 	CreateDefinition(ctx context.Context, def Definition) error
 	GetDefinition(ctx context.Context, id string) (Definition, error)
+	// Stage 返回定义的当前阶段（strategy_definitions.stage，默认 draft）。
+	// 阶段是资产聚合的状态，**不挂在 Definition 上**（V3 M1 钉住该类型字段集，
+	// 见 internal/definition 的 TestAssetDefinitionUnchanged）。
+	Stage(ctx context.Context, id string) (Stage, error)
 	SetActive(ctx context.Context, id, versionHash, artifactHash string) error
+	// SetActiveOnStage 与 SetActive 同语义，并在同一读改写事务/锁内按 target
+	// 推进阶段（target 为空 = 不推进）。from 一律取存储的当前阶段。
+	SetActiveOnStage(ctx context.Context, id, versionHash, artifactHash string, target Stage) (Stage, error)
 
 	// SeedBuiltin 是内置策略的**出厂种子**：在一个事务（Memory 是一把锁）里
 	// 完成「建定义 → 登记版本 → 置 active_version_hash」，语义对齐 risk 仓
@@ -43,6 +50,9 @@ type Store interface {
 	// Promote / Deprecate 是「状态 + 生效指针」的**单事务**写入：两步分开写
 	// 会留下 promoted 但 latest 指向旧字节的半截状态。
 	Promote(ctx context.Context, id, versionHash, artifactHash, log string) error
+	// PromoteOnStage 与 Promote 同事务，并按 target 推进定义阶段（单事务 +
+	// 定义行锁；target 为空 = 不推进，既有语义不变）。返回迁移后的阶段。
+	PromoteOnStage(ctx context.Context, id, versionHash, artifactHash, log string, target Stage) (Stage, error)
 	Deprecate(ctx context.Context, id, versionHash, artifactHash, log string) error
 
 	// build job 持久化：job 一落库就能跨进程重启被查询（未落项 #2）。
@@ -66,6 +76,7 @@ type Memory struct {
 
 type memStrategy struct {
 	def       Definition
+	stage     Stage
 	versions  map[string]*Version
 	artifacts map[string]*Artifact // by artifact_hash
 }
@@ -100,6 +111,7 @@ func (m *Memory) CreateDefinition(ctx context.Context, def Definition) error {
 	cp.Capability = def.Capability.Clone()
 	m.defs[def.ID] = &memStrategy{
 		def:       cp,
+		stage:     StageDraft,
 		versions:  make(map[string]*Version),
 		artifacts: make(map[string]*Artifact),
 	}
@@ -122,33 +134,63 @@ func (m *Memory) GetDefinition(ctx context.Context, id string) (Definition, erro
 	return cp, nil
 }
 
+// Stage 返回定义的当前阶段（内存实现与 PG 的 stage 列同语义）。
+func (m *Memory) Stage(ctx context.Context, id string) (Stage, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, err := m.strategy(id)
+	if err != nil {
+		return "", err
+	}
+	if !s.stage.Valid() {
+		return "", fmt.Errorf("%w: stored stage %q of %q", ErrInvalidStage, s.stage, id)
+	}
+	return s.stage, nil
+}
+
 // SetActive 写 active_version_hash / active_artifact_hash；空串 = 清空（deprecate）。
 //
 // builtin 是唯一允许「有 active 版本、无 active artifact」的载体（ADR-0006）：
 // 它的实现编译在二进制里，active_artifact_hash 为空是契约的一部分。wasm / so
 // 仍要求两者同时出现，防止版本指针指向不存在的字节。
 func (m *Memory) SetActive(ctx context.Context, id, versionHash, artifactHash string) error {
+	_, err := m.SetActiveOnStage(ctx, id, versionHash, artifactHash, "")
+	return err
+}
+
+// SetActiveOnStage 在一把锁内完成生效指针写入与阶段推进（对齐 PG 的单事务语义）。
+func (m *Memory) SetActiveOnStage(ctx context.Context, id, versionHash, artifactHash string, target Stage) (Stage, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, err := m.strategy(id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if (versionHash == "") != (artifactHash == "") {
 		if versionHash == "" || s.def.Carrier != CarrierBuiltin {
-			return fmt.Errorf("%w: active version and artifact must be set or cleared together", ErrInvalidDefinition)
+			return "", fmt.Errorf("%w: active version and artifact must be set or cleared together", ErrInvalidDefinition)
 		}
+	}
+	next, changed, err := planStageAdvance(id, s.stage, target)
+	if err != nil {
+		return "", err
 	}
 	s.def.ActiveVersionHash = versionHash
 	s.def.ActiveArtifactHash = artifactHash
 	if versionHash != "" {
 		s.def.BaselineEstablished = true
 	}
+	if changed {
+		s.stage = next
+	}
 	s.def.UpdatedAt = time.Now().UTC()
-	return nil
+	return s.stage, nil
 }
 
 // SeedBuiltin 在一把锁内完成出厂种子的三步写入（对齐 PG 的单事务语义）。
@@ -185,6 +227,7 @@ func (m *Memory) SeedBuiltin(ctx context.Context, def Definition, version Versio
 	cp.BaselineEstablished = true
 	m.defs[def.ID] = &memStrategy{
 		def:       cp,
+		stage:     StageDraft,
 		versions:  map[string]*Version{version.VersionHash: &version},
 		artifacts: make(map[string]*Artifact),
 	}
@@ -467,36 +510,56 @@ func cloneJob(job BuildJob) BuildJob {
 	return job
 }
 
-// Promote 在单锁内完成 validated → promoted 与生效指针写入。
+// Promote 在单锁内完成 validated → promoted 与生效指针写入（不推进阶段）。
 func (m *Memory) Promote(ctx context.Context, id, versionHash, artifactHash, log string) error {
+	_, err := m.PromoteOnStage(ctx, id, versionHash, artifactHash, log, "")
+	return err
+}
+
+// PromoteOnStage 在单锁内完成状态机 + 生效指针 + 阶段推进。
+//
+// 阶段判定是**读改写同一把锁**：Memory 的锁等价于 PG 的定义行锁，并发调用不会
+// 各自读到旧阶段再各自前进（那会丢掉一次迁移或产生 fork）。
+func (m *Memory) PromoteOnStage(ctx context.Context, id, versionHash, artifactHash, log string, target Stage) (Stage, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, err := m.strategy(id)
 	if err != nil {
-		return err
+		return "", err
+	}
+	next, changed, err := planStageAdvance(id, s.stage, target)
+	if err != nil {
+		return "", err
 	}
 	a, ok := s.artifacts[artifactHash]
 	if !ok {
-		return fmt.Errorf("%w: %s", ErrArtifactNotFound, artifactHash)
+		return "", fmt.Errorf("%w: %s", ErrArtifactNotFound, artifactHash)
 	}
-	if a.Status != StatusValidated {
-		return fmt.Errorf("%w: artifact %s is %s, want %s", ErrInvalidTransition, artifactHash, a.Status, StatusValidated)
-	}
-	a.Status = StatusPromoted
-	if log != "" {
-		if a.CompileLog != "" {
-			a.CompileLog += "\n"
+	alreadyActive := s.def.ActiveVersionHash == versionHash && s.def.ActiveArtifactHash == artifactHash
+	// target 非空时允许「同一已生效字节只推进阶段」：阶段是策略聚合的状态，
+	// 不该逼调用方为每次晋级重造一份 artifact。其余情况仍要求 validated。
+	if a.Status == StatusValidated {
+		a.Status = StatusPromoted
+		if log != "" {
+			if a.CompileLog != "" {
+				a.CompileLog += "\n"
+			}
+			a.CompileLog += log
 		}
-		a.CompileLog += log
+	} else if !(target != "" && a.Status == StatusPromoted && alreadyActive) {
+		return "", fmt.Errorf("%w: artifact %s is %s, want %s", ErrInvalidTransition, artifactHash, a.Status, StatusValidated)
 	}
 	s.def.ActiveVersionHash = versionHash
 	s.def.ActiveArtifactHash = artifactHash
 	s.def.BaselineEstablished = true
+	if changed {
+		s.stage = next
+	}
 	s.def.UpdatedAt = time.Now().UTC()
-	return nil
+	return s.stage, nil
 }
 
 // Deprecate 在单锁内完成 promoted → deprecated 与生效指针清空。

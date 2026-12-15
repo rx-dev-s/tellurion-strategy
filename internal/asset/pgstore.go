@@ -118,44 +118,94 @@ func (p *PG) GetDefinition(ctx context.Context, id string) (Definition, error) {
 	return def, nil
 }
 
+// Stage 返回定义的当前阶段（strategy_definitions.stage）。
+func (p *PG) Stage(ctx context.Context, id string) (Stage, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var raw string
+	err := p.pool.QueryRow(ctx,
+		`SELECT stage FROM strategy.strategy_definitions WHERE id = $1`, id).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("%w: %q", ErrStrategyNotFound, id)
+	}
+	if err != nil {
+		return "", err
+	}
+	stage := Stage(raw)
+	if !stage.Valid() {
+		return "", fmt.Errorf("%w: stored stage %q of %q", ErrInvalidStage, raw, id)
+	}
+	return stage, nil
+}
+
 // SetActive 写 active_version_hash / active_artifact_hash；空串 = 清空（deprecate）。
 func (p *PG) SetActive(ctx context.Context, id, versionHash, artifactHash string) error {
+	_, err := p.SetActiveOnStage(ctx, id, versionHash, artifactHash, "")
+	return err
+}
+
+// SetActiveOnStage 在单事务里写生效指针并按 target 推进阶段。
+//
+// 定义行用 `SELECT ... FOR UPDATE` 锁住：`from` 只取存储的当前阶段，回退 / 跳级
+// 在这里被拒绝（读改写同一事务，两个并发请求不会各自读到旧阶段再各走一步）。
+func (p *PG) SetActiveOnStage(ctx context.Context, id, versionHash, artifactHash string, target Stage) (Stage, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		carrier string
+		current string
+		activeV *string
+		activeA *string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT carrier, stage, trim(active_version_hash), trim(active_artifact_hash)
+		  FROM strategy.strategy_definitions WHERE id = $1 FOR UPDATE`, id).
+		Scan(&carrier, &current, &activeV, &activeA)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("%w: %q", ErrStrategyNotFound, id)
+	}
+	if err != nil {
+		return "", err
+	}
+	if !Stage(current).Valid() {
+		return "", fmt.Errorf("%w: stored stage %q of %q", ErrInvalidStage, current, id)
 	}
 	if (versionHash == "") != (artifactHash == "") {
 		// builtin 是唯一允许「有 active 版本、无 active artifact」的载体（ADR-0006）。
 		// 版本级清空（deprecate）仍要求两者一起清。
-		if versionHash == "" {
-			return fmt.Errorf("%w: active version and artifact must be set or cleared together", ErrInvalidDefinition)
-		}
-		var carrier string
-		err := p.pool.QueryRow(ctx,
-			`SELECT carrier FROM strategy.strategy_definitions WHERE id = $1`, id).Scan(&carrier)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("%w: %q", ErrStrategyNotFound, id)
-		}
-		if err != nil {
-			return err
-		}
-		if Carrier(carrier) != CarrierBuiltin {
-			return fmt.Errorf("%w: carrier %s needs an artifact with its active version", ErrInvalidDefinition, carrier)
+		if versionHash == "" || Carrier(carrier) != CarrierBuiltin {
+			return "", fmt.Errorf("%w: active version and artifact must be set or cleared together", ErrInvalidDefinition)
 		}
 	}
-	tag, err := p.pool.Exec(ctx, `
+	next, changed, err := planStageAdvance(id, Stage(current), target)
+	if err != nil {
+		return "", err
+	}
+	stageValue := current
+	if changed {
+		stageValue = string(next)
+	}
+	if _, err := tx.Exec(ctx, `
 		UPDATE strategy.strategy_definitions
 		   SET active_version_hash = $2, active_artifact_hash = $3,
 		       baseline_established = baseline_established OR $5,
-		       updated_at = $4
+		       stage = $6, updated_at = $4
 		 WHERE id = $1`,
-		id, nullable(versionHash), nullable(artifactHash), time.Now().UTC(), versionHash != "")
-	if err != nil {
-		return err
+		id, nullable(versionHash), nullable(artifactHash), time.Now().UTC(), versionHash != "", stageValue); err != nil {
+		return "", err
 	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%w: %q", ErrStrategyNotFound, id)
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
 	}
-	return nil
+	return Stage(stageValue), nil
 }
 
 // SeedBuiltin 在一个事务里完成出厂种子的三步写入：建定义 → 登记版本 → 置 active。
@@ -499,30 +549,94 @@ func (p *PG) UpdateStatus(ctx context.Context, id, artifactHash string, from, to
 // 两步分开写时，第二步失败会留下「artifact=promoted 但 latest 指向旧字节」；
 // 下一次 promote 又因状态机拒绝而永远修不回来。
 func (p *PG) Promote(ctx context.Context, id, versionHash, artifactHash, log string) error {
+	_, err := p.PromoteOnStage(ctx, id, versionHash, artifactHash, log, "")
+	return err
+}
+
+// PromoteOnStage 在同一事务里完成 artifact 状态机、生效指针与阶段推进。
+//
+// 阶段从**定义行锁内的当前值**推导（`SELECT ... FOR UPDATE`），请求体没有 from
+// 可填：调用方自报 from 等于自报一次跳级豁免。target 为空 = 不推进（既有
+// promote 语义不变）；target 等于当前阶段 = 幂等；其余必须逐级前进，回退 /
+// 跳级 / 未知阶段一律拒绝，事务整体回滚——不会留下「artifact 已 promoted、
+// 阶段没动」或反过来的半截状态。
+func (p *PG) PromoteOnStage(ctx context.Context, id, versionHash, artifactHash, log string, target Stage) (Stage, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := p.updateStatus(ctx, tx, id, artifactHash, StatusValidated, StatusPromoted, log); err != nil {
-		return err
+	var (
+		current string
+		activeV *string
+		activeA *string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT stage, trim(active_version_hash), trim(active_artifact_hash)
+		  FROM strategy.strategy_definitions WHERE id = $1 FOR UPDATE`, id).
+		Scan(&current, &activeV, &activeA)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("%w: %q", ErrStrategyNotFound, id)
+	}
+	if err != nil {
+		return "", err
+	}
+	if !Stage(current).Valid() {
+		return "", fmt.Errorf("%w: stored stage %q of %q", ErrInvalidStage, current, id)
+	}
+	next, changed, err := planStageAdvance(id, Stage(current), target)
+	if err != nil {
+		return "", err
+	}
+
+	// target 非空且本次目标就是当前生效字节时，允许只推进阶段（阶段是策略聚合
+	// 的状态，不该逼调用方为每次晋级重造 artifact）；其余仍要求 validated。
+	alreadyActive := deref(activeV) == versionHash && deref(activeA) == artifactHash
+	promoteArtifact := true
+	if target != "" && alreadyActive {
+		var status string
+		err := tx.QueryRow(ctx, `
+			SELECT status FROM strategy.strategy_artifacts
+			 WHERE strategy_id = $1 AND artifact_hash = $2 FOR UPDATE`, id, artifactHash).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", fmt.Errorf("%w: %s", ErrArtifactNotFound, artifactHash)
+		}
+		if err != nil {
+			return "", err
+		}
+		if Status(status) == StatusPromoted {
+			promoteArtifact = false
+		}
+	}
+	if promoteArtifact {
+		if err := p.updateStatus(ctx, tx, id, artifactHash, StatusValidated, StatusPromoted, log); err != nil {
+			return "", err
+		}
+	}
+
+	stageValue := current
+	if changed {
+		stageValue = string(next)
 	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE strategy.strategy_definitions
 		   SET active_version_hash = $2, active_artifact_hash = $3,
-		       baseline_established = TRUE, updated_at = $4
-		 WHERE id = $1`, id, versionHash, artifactHash, time.Now().UTC())
+		       baseline_established = TRUE, stage = $5, updated_at = $4
+		 WHERE id = $1`, id, versionHash, artifactHash, time.Now().UTC(), stageValue)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%w: %q", ErrStrategyNotFound, id)
+		return "", fmt.Errorf("%w: %q", ErrStrategyNotFound, id)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return Stage(stageValue), nil
 }
 
 // Deprecate 在一个事务里写 artifact 状态并按需清空生效指针。

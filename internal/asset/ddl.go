@@ -297,4 +297,12 @@ var migrationStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS model_serving_configs_artifact_idx
 		ON strategy.model_serving_configs (artifact_hash)`,
+
+	// I-V43.P4 接线（2026-12-16，STRATEGY-V2-W5-V43-STAGE-GATE）：策略制品的
+	// 阶段状态。按 V3 边界落在资产聚合（strategy_definitions），默认初始阶段
+	// `draft`；**词表与顺序的唯一真相是 `internal/asset/stage_gate.go`**
+	// （core `champion.stageLadder` 的镜像），DDL 不复制 CHECK —— 阶梯加一级时
+	// 不该需要改两条迁移。写者只有本仓的 Promote 路径（事务内行锁 + 单调校验）。
+	`ALTER TABLE strategy.strategy_definitions
+		ADD COLUMN IF NOT EXISTS stage TEXT NOT NULL DEFAULT 'draft'`,
 }
