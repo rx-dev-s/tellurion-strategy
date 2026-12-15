@@ -183,6 +183,7 @@ func TestServedPolicyIsServiceOnly(t *testing.T) {
 		"POST /api/strategies/{id}/versions/{hash}/deprecate",
 		"POST /internal/strategies/{id}/artifacts",
 		"POST /internal/strategies/{id}/builds/{job_id}",
+		"POST /internal/strategies/{id}/evidence",
 		"POST /api/strategies/{id}/definitions",
 		"POST /api/strategies/drafts/build",
 		"POST /api/strategy-definitions/{id}/freeze",

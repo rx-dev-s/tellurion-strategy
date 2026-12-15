@@ -65,7 +65,7 @@ var (
 	errLifecycleUnavailable = errors.New("lifecycle ledger is not configured")
 )
 
-// API 是业务端点（5+2 条公开读 + 11 条受保护写）+ 2 个探针的路由器。
+// API 是业务端点（8 条公开读 + 14 条受保护写）+ 2 个探针的路由器。
 type API struct {
 	svc          *asset.Service
 	mux          *http.ServeMux
@@ -133,14 +133,14 @@ func New(svc *asset.Service, opts ...Option) (*API, error) {
 	return a, nil
 }
 
-// register 挂路由。探针公开且不限流；`policy.go` 的八条走 requireAuth
-// （鉴权先于限流）；其余 5 条读端点只限流（端口隔离是它们的边界，见 policy.go）。
+// register 挂路由。探针公开且不限流；`policy.go` 的受保护写端点走 requireAuth
+// （鉴权先于限流）；其余读端点只限流（端口隔离是它们的边界，见 policy.go）。
 func (a *API) register() {
 	// 公开探针（G1 ③）：探针不鉴权、不限流——被限流会被调用方读成未登录。
 	a.mux.HandleFunc("GET /healthz", a.healthz)
 	a.mux.HandleFunc("GET /readyz", a.readyz)
 
-	// 受保护的八条（裁决 ⑫ + STRAT-WRITE-AUTH-ROLLOUT 写侧收紧）。
+	// 受保护的资产写端点（裁决 ⑫ + STRAT-WRITE-AUTH-ROLLOUT 写侧收紧）。
 	a.mux.HandleFunc("POST /api/strategies", a.requireAuth(a.createDefinition))
 	a.mux.HandleFunc("PUT /api/strategies/{id}/source", a.requireAuth(a.putSource))
 	a.mux.HandleFunc("POST /api/strategies/{id}/build", a.requireAuth(a.submitBuild))
@@ -151,6 +151,10 @@ func (a *API) register() {
 	a.mux.HandleFunc("POST /api/strategies/{id}/versions/{hash}/promote", a.requireAuth(a.promote))
 	a.mux.HandleFunc("POST /internal/strategies/{id}/artifacts", a.requireAuth(a.registerArtifact))
 	a.mux.HandleFunc("POST /internal/strategies/{id}/builds/{job_id}", a.requireAuth(a.reportBuildJob))
+	// P1D 证据登记（内部凭据）：证据落点就是冻结节（frozen_champions 的
+	// evidence_* / review_refs / protocol_ref），与 freeze 同一次 append；
+	// 同身份重登记幂等。public 面（promote body / 无凭证）不可写。
+	a.mux.HandleFunc("POST /internal/strategies/{id}/evidence", a.requireAuth(a.registerEvidence))
 
 	// V3 M2 T4：定义聚合登记与冠军冻结/解冻（写侧，service-only）。
 	a.mux.HandleFunc("POST /api/strategies/{id}/definitions", a.requireAuth(a.registerDefinition))
@@ -328,7 +332,7 @@ func (a *API) promote(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r, maxJSONBody, &req) {
 		return
 	}
-	artifact, err := a.svc.Promote(r.Context(), r.PathValue("id"), r.PathValue("hash"), req.Toolchain, req.Shadow)
+	artifact, evidence, err := a.svc.PromoteWithEvidence(r.Context(), r.PathValue("id"), r.PathValue("hash"), req.Toolchain, req.Shadow)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -355,7 +359,11 @@ func (a *API) promote(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, artifactView(artifact))
+	// 证据门禁结论随响应回显（P1D）：`not_evaluated` 必须显式可见，不能被
+	// 调用方读成「证据已核」；`passed` 才是证据与冻结节逐项一致的唯一结论。
+	view := artifactView(artifact)
+	view["evidence"] = evidenceView(evidence)
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (a *API) deprecate(w http.ResponseWriter, r *http.Request) {
@@ -694,7 +702,17 @@ func (a *API) freezeChampion(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, maxJSONBody, &req) {
 		return
 	}
-	champion, err := a.registry.Freeze(r.Context(), r.PathValue("id"), registry.FreezeInput{
+	champion, err := a.registry.Freeze(r.Context(), r.PathValue("id"), req.input())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, champion)
+}
+
+// input 把 wire 形状收成 registry 的入参（freeze 与证据登记共用同一份校验）。
+func (req freezeRequest) input() registry.FreezeInput {
+	return registry.FreezeInput{
 		DefinitionHash: req.DefinitionHash,
 		ArtifactHash:   req.ArtifactHash,
 		VersionHash:    req.VersionHash,
@@ -704,12 +722,53 @@ func (a *API) freezeChampion(w http.ResponseWriter, r *http.Request) {
 		ReviewRefs:     req.ReviewRefs,
 		ApprovedBy:     req.ApprovedBy,
 		ApprovedAt:     req.ApprovedAt,
-	})
+	}
+}
+
+// registerEvidence 是 P1D 的**证据登记**写入面（内部凭据，service-only）。
+//
+// 证据的落点就是冻结节：`frozen_champions` 的 `evidence_id` / `evidence_hash` /
+// `review_refs` / `protocol_ref` 是证据 bundle 的引用位（都在契约冻结节身份里），
+// 因此本端点**不新增列、不建第二本证据账**，与 `/freeze` 是同一张表的同一次
+// append。差异只在重试语义：同身份（`set_hash`）重登记幂等 200，供内部调用方
+// 安全重试；身份不同仍 409 `already_frozen`。
+//
+// public 面不可写：promote body 不接受任何证据字段（`DisallowUnknownFields`），
+// 证据只能由本内部端点凭 service token 登记。
+func (a *API) registerEvidence(w http.ResponseWriter, r *http.Request) {
+	if a.registry == nil {
+		writeError(w, errRegistryUnavailable)
+		return
+	}
+	var req freezeRequest
+	if !decodeJSON(w, r, maxJSONBody, &req) {
+		return
+	}
+	champion, reused, err := a.registry.RegisterEvidence(r.Context(), r.PathValue("id"), req.input())
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, champion)
+	status := http.StatusCreated
+	if reused {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, champion)
+}
+
+// evidenceView 是 promote 响应里的证据门禁回显（P1D）。
+func evidenceView(result asset.EvidenceGateResult) map[string]any {
+	reasons := result.Reasons
+	if reasons == nil {
+		reasons = []string{}
+	}
+	return map[string]any{
+		"decision":      result.Decision,
+		"reasons":       reasons,
+		"freeze_id":     result.FreezeID,
+		"evidence_id":   result.EvidenceID,
+		"evidence_hash": result.EvidenceHash,
+	}
 }
 
 // unfreezeRequest 是解冻三件套：actor / reason / ref 全部必填（缺一 ⇒ 400
@@ -1037,6 +1096,10 @@ func classify(err error) (int, string) {
 		return http.StatusConflict, "shadow_metrics_not_met"
 	case errors.Is(err, asset.ErrBaselineHistoryGap):
 		return http.StatusConflict, "baseline_history_gap"
+	case errors.Is(err, asset.ErrEvidenceMissing):
+		return http.StatusConflict, "evidence_missing"
+	case errors.Is(err, asset.ErrEvidenceMismatch):
+		return http.StatusConflict, "evidence_mismatch"
 	case errors.Is(err, asset.ErrInvalidParameter), errors.Is(err, asset.ErrInvalidDefinition):
 		return http.StatusBadRequest, codeInvalidRequest
 

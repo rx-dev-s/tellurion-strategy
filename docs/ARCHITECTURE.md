@@ -50,17 +50,19 @@ cmd/
                      → 内部端点登记 artifact / 回写 running 与终态 → stdout / -report 输出逐作业终态与失败原因
 internal/
   asset/             领域核心：模型 / VersionHash / Verify / WasmImports / ImportPolicyFor
-                     / Store 端口 + Memory 与 PG 实现 / Migrations()（幂等 DDL）/ Service（9 端点语义）
+                     / Store 端口 + Memory 与 PG 实现 / Migrations()（幂等 DDL）/ Service（端点语义）
+                     / evidence.go（P1D 证据门禁：读冻结节三态判定，纯函数）
                      / promotions.go（promote 审计端口 + PG/Memory 实现 + /readyz 的 PG Ready 检查）
                      / cache.go（L1 内存 LRU + L2 磁盘内容寻址 + latest TTL）
                      / builtin.go（14 个内置策略的 carrier=builtin 同步登记）
                      / elf.go（carrier=so 的导出符号表校验：entry 必须是已定义 GLOBAL/WEAK 符号）
-  httpapi/           传输层：标准库 http.ServeMux，20 个业务端点（5 条公开读 + 8 条受保护写：
-                     5 条资产写 create / source / build / validate / deprecate + `/promote` + 2 条 `/internal/*`
-                     ；V3 M2 T4 的定义聚合登记 + freeze / unfreeze 与 2 条读面；V3 M3c T12 的生命周期读面
-                     + 迁移写面）
+  httpapi/           传输层：标准库 http.ServeMux，22 个业务端点（8 条公开读 + 14 条受保护写：
+                     5 条资产写 create / source / build / validate / deprecate + `/promote` + 3 条 `/internal/*`
+                     （artifact 回填 / build 回写 / P1D 证据登记）；V3 M2 T4 的定义聚合登记 + freeze / unfreeze
+                     与 2 条读面；V3 M3c T12 的生命周期读面 + 迁移写面；C3 draft build）
                      + 2 个公开探针（/healthz /readyz）；policy.go 的 servedPolicy 给全部写端点挂
                      kit service-token 闸；auth.go 鉴权先于限流；limit.go 按身份令牌桶
+                     （P1D 证据门禁的判定在 asset/evidence.go，promote 只读冻结节，不做第二本证据账）
   lifecycle/         V3 M3c T12 退役生命周期账：Store 端口（Latest / AppendIfCurrent / History /
                      TransitionExists / Freezes，**没有** Update / Delete）+ Memory 与 PG 实现 +
                      Service（契约 Validate + 本仓历史性校验 + 读面 Snapshot）。当前态由最新迁移行派生

@@ -88,6 +88,13 @@ var (
 	// ErrBaselineHistoryGap 是「建立过基线、但当前 active 指针为空」：不允许走
 	// 免比较重建路径（用户裁决 2026-12-01），必须显式拒绝而不是静默放行。
 	ErrBaselineHistoryGap = errors.New("strategy: baseline history exists but the active pointer is empty")
+
+	// P1D 证据门禁的拒绝族（`internal/asset/evidence.go`）：活跃冻结节在场时，
+	// promote 必须引用与目标逐项一致的证据；缺失或不一致即拒绝。
+	// 「判不了」（没有活跃冻结节）不在这两个哨兵里——它是 not_evaluated，
+	// 不拒绝 V1 常规路径，但也绝不冒充通过。
+	ErrEvidenceMissing  = errors.New("strategy: promotion evidence is missing from the frozen champion")
+	ErrEvidenceMismatch = errors.New("strategy: promotion evidence does not match the promote target")
 )
 
 // 编译 / 资产错误族（QT-41b ④）：自 contracts v0.4.0 起由契约仓定义，

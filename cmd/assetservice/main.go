@@ -199,6 +199,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// P1D：promote 读冻结节（证据缺失 / 不一致即拒绝；无冻结节 ⇒ not_evaluated，
+	// V1 builtin / wasm 按既有逻辑继续）。registry 需要 asset.Service 做定义复算，
+	// 只能在这里后置注入；注入发生在 Listen 之前，不存在并发读写。
+	svc.WithFrozenEvidence(defRegistry)
 
 	// V3 M3c T12：退役生命周期账（append-only 迁移行 + 读面）。
 	// PG 腿复用同一连接池（DDL 已由 pg.Migrate 执行）；内存腿没有 frozen_champions，

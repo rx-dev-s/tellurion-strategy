@@ -66,6 +66,9 @@ verified-by: V3 M4 T2——新增四张 append-only 模型账表（`strategy.mod
   部分唯一索引 `frozen_champions_active_strategy_idx ON (strategy_id) WHERE unfrozen_at IS NULL`
   保证同一策略同时最多一个活跃冻结节；旧冻结节永久可读（`approved_at` TIMESTAMPTZ 与契约的
   RFC3339 UTC 秒级 Z 结尾一一对应，写入侧已由 `frozen.Champion.Validate` 收口）。
+  **P1D（2026-12-15）**：`evidence_id` / `evidence_hash` / `review_refs` / `protocol_ref` 就是 5+1 verdict
+  的证据引用位（都在 `set_hash` 覆盖范围内），由内部端点 `POST /internal/strategies/{id}/evidence`
+  登记——**不新增列、不建第二本证据账**；promote 只读这一行判证据三态。
 - `lifecycle_transitions`（V3 M3c T12，2026-12-08）：`PRIMARY KEY (transition_id)`；append-only。
   索引 `lifecycle_transitions_definition_idx (definition_hash, decided_at DESC)` 服务于「当前态派生」。
   **append-only 的兜底方式（设计取舍，登记在案）**：单角色部署下 `REVOKE UPDATE, DELETE` 无意义，
