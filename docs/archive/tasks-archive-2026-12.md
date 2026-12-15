@@ -8,6 +8,7 @@
 
 | ID | 标题 | 收口日期 | commit / 正文所记 | 证据链接 |
 |---|---|---|---|---|
+| STRATEGY-V2-W5-V43-STAGE-GATE | 分级准入的策略制品腿（V2 门禁 / 晋级回退单调性） | 2026-12-16 | PR #7 merge `880ecf7`；真库腿 CI run `49653342110` | [原文](#STRATEGY-V2-W5-V43-STAGE-GATE) |
 | STRATEGY-V2-P1D-EVIDENCE-REGISTRATION | 精验凭证登记（promote 读冻结节） | 2026-12-15 | 内部端点 + 三态判定；V2 门禁仍未接线 | [原文](#STRATEGY-V2-P1D-EVIDENCE-REGISTRATION) |
 | STRATEGY-V2-P1D-FROZEN-V1-IDENTITY | 冻结 V1 的资产侧身份 | 2026-12-15 | 关闭口径：`frozen_champions` 是唯一载体 | [原文](#STRATEGY-V2-P1D-FROZEN-V1-IDENTITY) |
 | STRATEGY-V2-W3-V25-P1-BASELINE-IDENTITY | 影子对照的基线身份 | 2026-12-01 | `b868bb6` | [原文](#STRATEGY-V2-W3-V25-P1-BASELINE-IDENTITY) |
@@ -152,3 +153,83 @@
 - **验收证据**（本地 PG 16，隔离库 `tellurion_strategy_m4_test`，**非部署库**）：`go build ./...` / `go vet ./...` 通过、`gofmt -l .` 无输出；`go test ./... -count=1 -p 1`（带 DSN）全绿；`internal/model` 带 DSN 2 条真库用例 PASS（无 DSN 时 SKIP）。
 - **破坏验证 3 条（`%TEMP%` 副本，已逐字节还原）**：① 放开制品覆盖（删 memory 的两道重复校验）⇒ `TestModelArtifactAppendOnly` 红（`Expected error … but got nil`）；② `Retrain` 直接返回 nil（等价于删掉迁移行仍放行）⇒ `TestRetrainAndRollbackUseLifecycleEdges/再训练＝…` 红（history 0 条）；③ 关掉回退边检查（`if false && …`）⇒ `TestRetrainAndRollbackUseLifecycleEdges/回退不得跳级` 红（拿到的错误退化为 `lifecycle: transition does not satisfy the contract`，本包 `ErrIllegalEdge` 判据失守）。还原后 SHA256 与改前逐字节一致、用例复绿。
 - **未做 / 未验证**：不加 HTTP 端点（消费方未到位，另立单）；`ModelEvaluation` 不落本仓（owner = orchestration）；`-race` 与 CI 未跑（本机未跑，按口径记「未跑」）；真栈 e2e 未跑。
+
+## 2026-12-16 台账归档搬入（V43 阶段门禁单）
+
+> 来源：2026-12-16 台账归档（docs-governance）。本批只改台账，零业务代码、零 DDL、不改 contracts；
+> 以下 ✅ 条目自 `docs/TASKS.md` 逐字搬运，未改写、未重算证据，标题上方补 `<a id="STRATEGY-V2-W5-V43-STAGE-GATE">` 锚。
+
+<a id="STRATEGY-V2-W5-V43-STAGE-GATE"></a>
+
+### STRATEGY-V2-W5-V43-STAGE-GATE · 分级准入的策略制品腿（V2 门禁 / 晋级回退单调性） [P2] ✅ 实现（2026-12-16；真库腿 ✅ CI run 49653342110，PR #7 / merge `880ecf7`）
+
+> 档 5（v2 门禁）· 来源：v2 实现设计 §1 `I-V43.P2/P4` + §2.2 W5 ⑥/⑨ + §3 `E-V43-1/E-V43-2` · 依赖：`I-V42.P1~P3`（路由/参数包判定口径）
+
+> **解挂裁决（2026-12-16，按 V3 边界）**：阶段状态属于 **strategy 资产聚合**，落本仓
+> `strategy.strategy_definitions.stage`；服务端从存储的当前阶段推导 `from`，**不接受调用方自报**；
+> 阶段只能单调前进（回退 / 跳级一律拒绝）。取证依据：v2 实现设计 `I-V43.P4` 明写落
+> `strategy:internal/asset/promotions.go`；core `internal/champion/stage_gate.go` 自述「纯判定（无 IO、
+> 无状态）……写入审计、更新状态都不在这里」⇒ 证据判定归 core、阶段状态归本仓，**无需 core 先改契约**。
+> 原「策略腿已并入 core `CORE-V2-GATES-UNWIRED`」只指 **V2 参数包门禁**（`EvaluateV2Gate`），与阶段登记面是两件事。
+
+- **① 目标**：策略制品侧的分级准入——V2 参数包门禁在缺少被门禁对象时**判不可判、保持原级**，晋级/回退按阶段单调（不跳级、不借回退绕过）。
+- **② 上下文（实测，2026-12-01）**：本仓无参数包本体（`STRATEGY-V2-P1D-FROZEN-V1-IDENTITY` 明写「不做参数包」，ADR-045 D8 也不进因子账本）；core 侧前置**已齐**：`internal/champion/stage_gate.go`（`dec0f0f` + 本轮五要素补记）、`pkg/router/enable.go`（`c5295c0`）；orch 证据账本已具备（`I-V43.P5` 复用）。**原台账把「V2 参数包存在」当成施工前置，与设计相反** —— 设计 `I-V43.P2` 的原话是「无参数包⇒不可判，保持原级」，即门禁**本就该在没有参数包时建成并只走不可判分支**。
+- **③ 要求**：① `internal/asset/v2_gate.go` 三态（`passed` / `rejected` / `undecidable`），参数包缺失或无身份 hash ⇒ `undecidable` 并点名 `v2_parameter_pack`；身份在场但判定口径（质量/可解释/校准，`I-V42.P1~P3`）未落地 ⇒ 仍 `undecidable` 并点名 `v2_gate_criteria`；`Promote()` 只认 `passed`。**已完成（仍未接线，见 2026-12-15 复核）。** ② `promotions.go` 增阶段单调：跳级与回退绕过拒绝（`I-V43.P4`）。**已完成并接线（2026-12-16）**：规则住 `internal/asset/stage_gate.go`（阶段词表 / 顺序镜像 core `tellurion:internal/champion/stage_gate.go` 的 `stageLadder`），`PromoteOnStage` / `SetActiveOnStage` 在读改写事务里（PG 定义行 `FOR UPDATE`）从存储推导 `from` 并校验单调；HTTP `promote` body 可带 `stage` 目标。③ 证据引用沿用既有 `baseline_identity_hash`/`shadow_report_ref` 形态扩展，不另立第三本账（ADR-045 D8）。
+- **④ 约束与非目标**：不在本仓造参数包；不做 V3 训练链路（`I-V43.P3` 挂起）；不改 core 冻结节（归 `I-V44.P6`/`I-V43.P6`）；V2 参数包的判定口径不在这里发明（归 `I-V42.P1~P3`），口径未落地前不返回 `passed`。
+- **⑤ 验收**：`go test ./internal/asset -run TestV2GateUndecidable -count=1` PASS —— 它只证明**不可判分支**（参数包缺席、无身份 hash、身份在场但口径未落地三条都 `undecidable` 且 `Promote()==false`），**不证明判定分支**（判定分支仍未落地，见 `TestV2GateUndecidable` 注释）。P4（`I-V43.P4`）：`go test ./internal/asset -run 'TestStagePromotion|TestStageLadderFrozen|TestStageAdvance' -count=1` PASS —— 规则级五条负例 + 登记面五条判据（单调前进 / 同阶段幂等 / 回退拒绝 / 跳级拒绝 / 并发写）；`go test ./internal/httpapi -run TestPromoteStageRegistrationHTTP -count=1` PASS —— wire 层 200 / 200 幂等 / 409 `demotion_rejected` / 409 `skip_level` / 400 `invalid_stage` 与详情、列表回 `stage`；`TELLURION_CORE_REPO=<core 仓> go test ./internal/asset -run TestStageLadderMirrorsCore -count=1` PASS —— 镜像与 core `stageLadder` 逐项一致；core 源不在场时该腿显式 skip（**skip ≠ 通过**，CI 只 checkout 本仓）。真库腿：`STRATEGY_TEST_DSN=<dsn> go test ./internal/asset -run 'TestStageAdvance_PG|TestStageAdvanceConcurrent_PG' -count=1` —— 本地无库按仓内约定 SKIP 并点名 `STRATEGY_TEST_DSN`（**skip ≠ 通过**）；CI run `49653342110`（PR #7，postgres:16 service + job 级 DSN）全绿，两条 PG 用例已实跑。**E-V43-1 在本仓仍记为「不可判定」**（需要 P2 的判定分支可用 + core V1 五要素**验收证据** E-V44-1/2/3 产出 + P3 解挂）；**E-V43-2 的规则级与链路级判据均已落地**，跨仓的「阶段证据判定」仍归 core `champion.StageGate`，不在本仓声称通过。
+- **⑥ 边界**：策略制品侧门禁在本仓；V1 门禁与身份冻结归 core（`I-V43.P1/P6`、`I-V44.P6`）；证据账本归 orchestration（`I-V43.P5`）。
+- **状态（2026-12-16 解挂）**：本单的**阶段登记面**（`I-V43.P4` 接线）已 ✅ 实现；剩下的两条都**不在本单**：
+  ① V2 参数包门禁（`EvaluateV2Gate` 接线）仍随 core 母单 `CORE-V2-GATES-UNWIRED` 挂起（等 `I-V42.P1~P3`
+  判定口径 + 参数包身份生产者）；② E-V43-1 仍不可判定（缺 core V1 五要素验收证据）。本单原来的三条重开条件
+  已因解挂失效：① core `stage_gate.go` 落地（已成立且本仓只做镜像）；② `v2_gate.go` 从「施工前置」改为
+  「判定分支的验证前置」（仍等口径）；③ V1 五要素验收证据（仍缺，但不阻塞本仓阶段登记面）。
+- **重开条件变化（2026-12-16）**：阶段登记面**不再有挂起条件**；若要**支持有据回退**（`demotion` 从拒绝改为
+  放行），须另立单并先定义回退证据面（事故单 / 报告坐标的落点）——否则回退仍是 409 `demotion_rejected`。
+  V2 参数包门禁的重开条件仍以 core `CORE-V2-GATES-UNWIRED` 为准。
+- **最近复核（2026-12-01）**：设计原文判读 + 不可判分支落地；`E-V43-1/E-V43-2` 在本仓仍**不可判定**，不得声称通过。
+- **最近复核（2026-12-15 `CORE-V2-GATES-UNWIRED`）**：`EvaluateV2Gate` 维持 **not_evaluated**（接不上，非忘记接）。两条理由：① 本门禁两条可达路径都返回 `undecidable`，接进 `Service.Promote` 会让**每次 V1（builtin/wasm）晋升**都撞「不可判 ⇒ 保持原级」，等于锁死 V1——错误接线；② V2 晋升路径不存在（`V2ParameterPackRef` 无生产者，`I-V42.P1~P3` 未落地），无可门禁对象。反证 `TestV2GateUndecidable`（`undecidable/rejected` 的 `Promote()` 恒 false）。重开条件同 ⑤/状态段：等判定口径 + 参数包身份后，在**真正的 V2 晋升点**接线并补负例。
+
+**施工记录（2026-12-16，阶段登记面接线）**
+
+- **改动**：`strategy.strategy_definitions` 追加 `stage TEXT NOT NULL DEFAULT 'draft'`（一条数组末尾的可重入
+  `ALTER`，已落地语句一字未改）；`internal/asset` 的 `Stage` 读写（`Store.Stage` /
+  `PromoteOnStage` / `SetActiveOnStage`）与 `EvaluateStageAdvance` / `planStageAdvance`
+  （`stage_gate.go`）；`Service.PromoteWithStage`（`Promote` / `PromoteWithEvidence` 保持原签名、
+  stage 为空时语义不变）；`ResolveResult.Stage` / `VersionView.Stage`；HTTP `promote` body 可选
+  `stage` 并在响应回 `stage`；三个哨兵 `ErrInvalidStage` / `ErrStageSkipLevel` / `ErrStageDemotion`
+  → 400 `invalid_stage` / 409 `skip_level` / 409 `demotion_rejected`。`go.mod` / contracts / core 未动。
+- **裁决理由**：阶段是策略聚合状态（不是 artifact 行状态、也不是 core 的判定结果），按 V3 边界落
+  `strategy_definitions.stage`；**`from` 一律由存储推导**，因为请求体一旦能带 `from`，调用方就能自报一次
+  跳级豁免。单调性在**读改写事务内**判定（PG `SELECT ... FOR UPDATE` / Memory 单锁），拒绝时整体回滚，
+  不留「artifact 已 promoted、阶段没动」。回退一律拒绝：本仓没有回退证据面（core 的 `DemotionRecord`
+  落点不在本仓），放行等于给一条无据下行通道。
+- **接线细节**：同一已生效字节可只推进阶段（不必重造 artifact）；`guardBaselineReplacement` 增加
+  「目标即当前生效字节 ⇒ 不是替换、也不是历史断档」的短路，否则幂等重复会撞 `baseline_history_gap`。
+  阶段进 resolve 详情缓存，promote 成功统一失效 latest。
+- **本地证据（Go 1.26.12，无 DSN）**：`go build ./...` / `go vet ./...` 通过，`gofmt -l internal` 无输出；
+  `TestStageAdvance*`（6 条内存腿）/ `TestPromoteStageRegistrationHTTP` / `TestStagePromotion` /
+  `TestStageLadderFrozen` 全 PASS；`TestStageAdvance_PG` / `TestStageAdvanceConcurrent_PG` 按设计
+  SKIP（信息点名 `STRATEGY_TEST_DSN is not set; skipping PostgreSQL integration tests`，**skip ≠ 通过**）。
+- **破坏验证（2 条，真做真还原）**：① `EvaluateStageAdvance` 的回退拒绝短路成
+  `if false && …` ⇒ `TestStageAdvanceRejectsDemotion` 红（得到 `<nil>`）、
+  `TestPromoteStageRegistrationHTTP` 红（回退返回 200，body `stage=draft`）；② 去掉
+  `Memory.PromoteOnStage` 的阶段写入 ⇒ `TestStageAdvanceIsMonotonic` 红
+  （`draft → shadow 后阶段 = "draft"`）。两刀各自还原后复绿。
+- **真库腿（本地 🔶 → CI ✅）**：两条 PG 用例（阶段列迁移、单调推进 / 幂等 / 跳级 / 回退、并发行锁）
+  只在 `STRATEGY_TEST_DSN` 存在时执行；本机无库未实跑（SKIP 并点名 `STRATEGY_TEST_DSN`，skip ≠ 通过），
+  已由 CI run `49653342110` 的 `postgres:16` service 实跑全绿。CI 的 DB 腿同时证明迁移可重放
+  （`stage` 列 `ADD COLUMN IF NOT EXISTS` 幂等）与并发定义行锁无丢更新。
+- **交付记录**：PR [#7](https://github.com/rx-dev-s/tellurion-strategy/pull/7)（merge commit `880ecf7`）——
+  代码、测试与文档同一原子提交 `b56b8c1`；本行与状态头行的 CI 证据为随后一笔纯文档补记（CI 绿后订正 🔶）。
+- **未做**：不接 V2 参数包门禁（仍随 core 母单）、不产 core 侧阶段证据判定、不改 `asset.Definition`
+  字段集（V3 M1 钉住，阶段走 `Store.Stage` 读面）。
+
+**交付（2026-12-15，`I-V43.P4` 纯规则）**
+
+- **改动**：新增 `internal/asset/stage_gate.go`（阶段单调纯规则）与两份用例——`stage_gate_test.go`（`TestStagePromotion` / `TestStageLadderFrozen`）、`stage_ladder_parity_test.go`（`TestStageLadderMirrorsCore`）。无 DDL、无接口、无依赖变更（`go.mod` 未动）。
+- **阶段源**：词表 / 顺序**镜像** core `tellurion:internal/champion/stage_gate.go` 的 `stageLadder`（`draft → shadow → production`）。core 的 module path 是单段 `tellurion`，本仓无法 import（单仓可自证，AGENTS §2），所以「引用」落在**源文件级比对**：`TestStageLadderMirrorsCore` 用 AST 读 core 的 `var stageLadder` 与同文件 const，逐项比名字与顺序；`TELLURION_CORE_REPO` 或邻接 checkout 都不在场时**显式 skip 并在信息里写明 skip ≠ 通过**（CI 不 checkout 其他仓）。本仓侧另有 `TestStageLadderFrozen` 钉死期望序列，防仓内被顺手重排。
+- **规则**：`EvaluateStageTransition(req)` 是纯函数（无 IO、不判证据）。合法 = 相邻级（晋级下一级 / 回退上一级）；跳级、跨级回退（借回退绕过）、同阶段、未知阶段、缺 `strategy_id` 一律拒绝，`Skipped` 与 detail **逐项点名**被跳过的阶段；`invalid_request` / `invalid_stage` / `same_stage` / `skip_level` 四个拒绝码沿用 core 同一套 wire 词。
+- **未接线（刻意）**：`Service.Promote` / HTTP 一行未改。本仓资产模型**没有阶段状态列**，`Promote` 也不知道「当前在哪一级」；硬接就得让调用方自报 `from`（自报即可绕过）或凭空造阶段（= 第二份阶段状态，正是 core 注释里「阶段归 strategy 登记面」要避免的）。同批**不接 V2 门禁**：`V2ParameterPackRef` 无生产者，接进去会锁死 V1 晋升（同上条 2026-12-15 复核）。接线点 = 阶段登记面出现生产者之后的真正晋级点，届时补正例 + 负例。
+- **本地证据**（Go 1.26.12，无 DSN）：`go build ./...` / `go vet ./internal/asset` 通过，`gofmt -l internal/asset` 无输出；`TestStagePromotion`（8 子例）/ `TestStageLadderFrozen` / `TestStageLadderMirrorsCore`（带 `TELLURION_CORE_REPO`）全 PASS。
+- **破坏验证（3 条，全部在隔离副本里做，共享工作树未改动）**：① 镜像重排（shadow / production 互换）⇒ `TestStageLadderFrozen` 红（「顺序即规则，不得重排」）；② 用一份多一级的假 core 源作 `TELLURION_CORE_REPO` ⇒ `TestStageLadderMirrorsCore` 红并列出两侧阶梯（证明该腿不是假绿）；③ 去掉晋级跳级拒绝分支 ⇒ `TestStagePromotion` 的「跳级晋级」与「只有相邻级放行」两子例红。
+- **未做**：不接 V2 门禁（理由同上）、不在本仓存阶段状态、不改 core、不改 contracts、不产 E-V43-2 的链路级证据。
